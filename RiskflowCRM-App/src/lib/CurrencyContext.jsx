@@ -1,4 +1,4 @@
-import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 
 const STORAGE_KEY = 'riskflow_crm:currency:v1';
 const RATES_CACHE_KEY = 'riskflow_crm:fx_rates:v1';
@@ -135,19 +135,41 @@ const saveCachedRates = (rates) => {
   return payload;
 };
 
+const numberFormatCache = new Map();
+
+const getCurrencyFormatter = (locale, code, minDigits, maxDigits) => {
+  const key = `${locale}|${code}|${minDigits}|${maxDigits}`;
+  let formatter = numberFormatCache.get(key);
+  if (!formatter) {
+    formatter = new Intl.NumberFormat(locale, {
+      style: 'currency',
+      currency: code,
+      minimumFractionDigits: minDigits,
+      maximumFractionDigits: maxDigits,
+    });
+    numberFormatCache.set(key, formatter);
+  }
+  return formatter;
+};
+
+const getCompactFormatter = (locale, maxDigits = 1) => {
+  const key = `${locale}|compact|0|${maxDigits}`;
+  let formatter = numberFormatCache.get(key);
+  if (!formatter) {
+    formatter = new Intl.NumberFormat(locale, {
+      notation: 'compact',
+      maximumFractionDigits: maxDigits,
+    });
+    numberFormatCache.set(key, formatter);
+  }
+  return formatter;
+};
+
 const formatWithCurrency = (amount, meta) =>
-  new Intl.NumberFormat(meta.locale, {
-    style: 'currency',
-    currency: meta.code,
-    minimumFractionDigits: meta.decimals,
-    maximumFractionDigits: meta.decimals,
-  }).format(Number(amount || 0));
+  getCurrencyFormatter(meta.locale, meta.code, meta.decimals, meta.decimals).format(Number(amount || 0));
 
 const formatCompactWithCurrency = (amount, meta) =>
-  `${meta.symbol}${new Intl.NumberFormat(meta.locale, {
-    notation: 'compact',
-    maximumFractionDigits: 1,
-  }).format(Number(amount || 0))}`;
+  `${meta.symbol}${getCompactFormatter(meta.locale, 1).format(Number(amount || 0))}`;
 
 export function CurrencyProvider({ children }) {
   const [currency, setCurrencyState] = useState(readSavedCurrency);
@@ -156,6 +178,8 @@ export function CurrencyProvider({ children }) {
   const [ratesError, setRatesError] = useState(null);
   const [ratesSource, setRatesSource] = useState('fallback');
   const [lastUpdated, setLastUpdated] = useState(null);
+
+  const activeControllerRef = useRef(null);
 
   const fetchRates = useCallback(async (force = false) => {
     if (!force) {
@@ -168,10 +192,23 @@ export function CurrencyProvider({ children }) {
       }
     }
 
+    if (activeControllerRef.current) {
+      activeControllerRef.current.abort();
+    }
+    const controller = new AbortController();
+    activeControllerRef.current = controller;
+    let timedOut = false;
+    const timeoutId = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, 8000);
+
     setRatesLoading(true);
     setRatesError(null);
     try {
-      const response = await fetch('https://open.er-api.com/v6/latest/USD');
+      const response = await fetch('https://open.er-api.com/v6/latest/USD', {
+        signal: controller.signal,
+      });
       if (!response.ok) {
         throw new Error(`HTTP ${response.status}`);
       }
@@ -183,11 +220,17 @@ export function CurrencyProvider({ children }) {
       if (!data.rates || typeof data.rates !== 'object' || !Number.isFinite(data.rates.EUR)) {
         throw new Error('Unexpected exchange rate response');
       }
+      if (activeControllerRef.current !== controller) {
+        return;
+      }
       const cached = saveCachedRates(data.rates);
       setRates(cached.rates);
       setRatesSource('live');
       setLastUpdated(new Date(cached.timestamp));
     } catch (error) {
+      if (error?.name === 'AbortError' && !timedOut) {
+        return;
+      }
       const cached = readCachedRates();
       if (cached) {
         setRates(cached.rates);
@@ -198,14 +241,26 @@ export function CurrencyProvider({ children }) {
         setRatesSource('fallback');
         setLastUpdated(null);
       }
-      setRatesError(error.message || 'Failed to load exchange rates');
+      setRatesError(
+        timedOut ? 'Exchange rate request timed out' : error.message || 'Failed to load exchange rates'
+      );
     } finally {
-      setRatesLoading(false);
+      clearTimeout(timeoutId);
+      if (activeControllerRef.current === controller) {
+        activeControllerRef.current = null;
+        setRatesLoading(false);
+      }
     }
   }, []);
 
   useEffect(() => {
     fetchRates();
+    return () => {
+      if (activeControllerRef.current) {
+        activeControllerRef.current.abort();
+        activeControllerRef.current = null;
+      }
+    };
   }, [fetchRates]);
 
   const setCurrency = useCallback((code) => {

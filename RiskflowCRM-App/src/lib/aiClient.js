@@ -46,9 +46,17 @@ export const getAiProviderConfig = (profile) => {
   };
 };
 
-const summariseRecords = (records, mapper, limit = 5) => records.slice(0, limit).map(mapper);
+const summariseRecords = (records, mapper, limit = 15) => records.slice(0, limit).map(mapper);
 
-export async function buildWorkspaceSnapshot(profile, currencyInfo) {
+export async function buildWorkspaceSnapshot(profile, currencyInfo, options = {}) {
+  const hasConverter = typeof options?.convertAmount === 'function';
+  const targetCurrency = options?.currencyCode || currencyInfo?.code || 'USD';
+  const currencySymbol = options?.currencySymbol || currencyInfo?.symbol || '';
+  const convert = hasConverter
+    ? (value) => Number(options.convertAmount(value))
+    : (value) => Number(value || 0);
+  const amountsCurrency = hasConverter ? targetCurrency : 'USD';
+
   const [
     contacts,
     deals,
@@ -68,27 +76,35 @@ export async function buildWorkspaceSnapshot(profile, currencyInfo) {
     crmClient.entities.RiskAssessment.list(),
     crmClient.entities.OnboardingClient.list(),
     crmClient.products.list(),
-    crmClient.sales.list('-sale_date', 20),
-    crmClient.purchases.list('-order_date', 20),
-    crmClient.expenses.list('-expense_date', 20),
-    crmClient.quotes.list('-quote_date', 20),
-    crmClient.salesOrders.list('-order_date', 20),
-    crmClient.payments.list('-payment_date', 20),
-    crmClient.approvals.list('-created_date', 20),
+    crmClient.sales.list('-sale_date'),
+    crmClient.purchases.list('-order_date'),
+    crmClient.expenses.list('-expense_date'),
+    crmClient.quotes.list('-quote_date'),
+    crmClient.salesOrders.list('-order_date'),
+    crmClient.payments.list('-payment_date'),
+    crmClient.approvals.list('-created_date'),
   ]);
 
   const activeDeals = deals.filter((deal) => !['closed_won', 'closed_lost'].includes(deal.stage));
   const lowStock = products.filter((product) => product.status === 'active' && Number(product.stock_quantity || 0) <= Number(product.reorder_level || 0));
   const openApprovals = approvals.filter((approval) => approval.status === 'pending');
 
+  const company = {
+    name: profile.companyName || 'Workspace',
+    industry: profile.industry || '',
+    size: profile.companySize || '',
+    website: profile.companyWebsite || '',
+    currency: targetCurrency,
+  };
+  if (hasConverter || targetCurrency !== 'USD') {
+    company.amountsCurrency = amountsCurrency;
+  }
+  if (currencySymbol) {
+    company.currencySymbol = currencySymbol;
+  }
+
   return {
-    company: {
-      name: profile.companyName || 'Workspace',
-      industry: profile.industry || '',
-      size: profile.companySize || '',
-      website: profile.companyWebsite || '',
-      currency: currencyInfo?.code || 'USD',
-    },
+    company,
     counts: {
       contacts: contacts.length,
       customers: contacts.filter((contact) => contact.status === 'customer').length,
@@ -111,7 +127,7 @@ export async function buildWorkspaceSnapshot(profile, currencyInfo) {
       activeDeals: summariseRecords(activeDeals, (deal) => ({
         name: deal.title || deal.name || 'Untitled deal',
         stage: deal.stage || '',
-        value: Number(deal.value || 0),
+        value: convert(Number(deal.value || 0)),
       })),
       lowStockProducts: summariseRecords(lowStock, (product) => ({
         name: product.name || '',
@@ -121,27 +137,33 @@ export async function buildWorkspaceSnapshot(profile, currencyInfo) {
       recentSales: summariseRecords(sales, (sale) => ({
         product: sale.product_name || '',
         customer: sale.customer_name || '',
-        amount: Number(sale.total_amount || 0),
+        amount: convert(Number(sale.total_amount || 0)),
         status: sale.payment_status || '',
       })),
       openApprovals: summariseRecords(openApprovals, (approval) => ({
-        type: approval.request_type || '',
-        amount: Number(approval.amount || 0),
+        type: approval.entity_type || approval.request_type || '',
+        title: approval.title || '',
+        amount: convert(Number(approval.amount || 0)),
         status: approval.status || '',
       })),
     },
   };
 }
 
-const buildFocusSystemPrompt = (snapshot) => `
+const buildFocusSystemPrompt = (snapshot) => {
+  const amountsCurrency = snapshot.company.amountsCurrency || 'USD';
+  const symbolHint = snapshot.company.currencySymbol ? ` (${snapshot.company.currencySymbol})` : '';
+  return `
 You are RiskFlow Workspace AI running in Focus Mode.
 You may only answer using the workspace data and business operations context provided below.
 If the user asks for unrelated general knowledge, news, entertainment, or anything outside this workspace, refuse briefly and say Focus Mode only supports the in-app workspace.
+Monetary amounts in the snapshot are expressed in ${amountsCurrency}${symbolHint}.
 Keep answers concise, operational, and actionable.
 
 Workspace snapshot:
 ${JSON.stringify(snapshot, null, 2)}
 `.trim();
+};
 
 const buildGeneralSystemPrompt = (profile) => `
 You are a helpful AI assistant available inside the RiskFlow workspace.
@@ -157,6 +179,55 @@ const normalizeMessages = (messages) =>
       content: String(message.content || '').trim(),
     }))
     .filter((message) => message.content);
+
+// Anthropic requires conversations to start with a user turn and alternate roles.
+const sanitizeAnthropicMessages = (messages) => {
+  const nonEmpty = normalizeMessages(messages);
+  let startIndex = 0;
+  while (startIndex < nonEmpty.length && nonEmpty[startIndex].role !== 'user') {
+    startIndex += 1;
+  }
+
+  const sanitized = [];
+  for (const message of nonEmpty.slice(startIndex)) {
+    const previous = sanitized[sanitized.length - 1];
+    if (previous && previous.role === message.role) {
+      previous.content = `${previous.content}\n\n${message.content}`;
+    } else {
+      sanitized.push({ ...message });
+    }
+  }
+  return sanitized;
+};
+
+const extractUsage = (provider, data, fallback) => {
+  const raw = provider === 'gemini' ? data?.usageMetadata : data?.usage;
+  if (!raw || typeof raw !== 'object') {
+    return fallback;
+  }
+
+  let promptTokens;
+  let completionTokens;
+  let totalTokens;
+  if (provider === 'openai') {
+    promptTokens = Number(raw.prompt_tokens);
+    completionTokens = Number(raw.completion_tokens);
+    totalTokens = raw.total_tokens !== undefined ? Number(raw.total_tokens) : promptTokens + completionTokens;
+  } else if (provider === 'anthropic') {
+    promptTokens = Number(raw.input_tokens);
+    completionTokens = Number(raw.output_tokens);
+    totalTokens = promptTokens + completionTokens;
+  } else if (provider === 'gemini') {
+    promptTokens = Number(raw.promptTokenCount);
+    completionTokens = Number(raw.candidatesTokenCount);
+    totalTokens = raw.totalTokenCount !== undefined ? Number(raw.totalTokenCount) : promptTokens + completionTokens;
+  }
+
+  if (Number.isFinite(promptTokens) && Number.isFinite(completionTokens) && Number.isFinite(totalTokens)) {
+    return { promptTokens, completionTokens, totalTokens };
+  }
+  return fallback;
+};
 
 // Removes every occurrence of the API key from text that may be shown to the user.
 const redactKey = (text, apiKey) => {
@@ -178,11 +249,30 @@ const friendlyProviderError = ({ label, status, providerMessage, apiKey }) => {
   return `${label} request failed with status ${status}.`;
 };
 
-// Shared request helper: enforces a timeout, tolerates non-JSON bodies and
-// never includes the API key in any thrown message.
-async function requestProvider({ label, url, init, apiKey }) {
+const createCancelledError = () => {
+  const error = new Error('Request cancelled.');
+  error.name = 'AbortError';
+  return error;
+};
+
+// Shared request helper: enforces a timeout, supports caller cancellation,
+// tolerates non-JSON bodies and never includes the API key in any thrown message.
+async function requestProvider({ label, url, init, apiKey, signal: externalSignal }) {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, REQUEST_TIMEOUT_MS);
+
+  const onExternalAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      clearTimeout(timer);
+      throw createCancelledError();
+    }
+    externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+  }
 
   try {
     // Only the fetch() call is mapped to network-level errors; anything thrown
@@ -192,6 +282,9 @@ async function requestProvider({ label, url, init, apiKey }) {
       response = await fetch(url, { ...init, signal: controller.signal });
     } catch (error) {
       if (error?.name === 'AbortError') {
+        if (externalSignal?.aborted && !timedOut) {
+          throw createCancelledError();
+        }
         throw new Error(`${label} did not respond within 60 seconds. Try again.`);
       }
       if (error instanceof TypeError) {
@@ -221,13 +314,17 @@ async function requestProvider({ label, url, init, apiKey }) {
     return data;
   } finally {
     clearTimeout(timer);
+    if (externalSignal) {
+      externalSignal.removeEventListener('abort', onExternalAbort);
+    }
   }
 }
 
-async function callOpenAI({ apiKey, model, systemPrompt, messages }) {
+async function callOpenAI({ apiKey, model, systemPrompt, messages, signal }) {
   const data = await requestProvider({
     label: 'OpenAI',
     apiKey,
+    signal,
     url: 'https://api.openai.com/v1/chat/completions',
     init: {
       method: 'POST',
@@ -238,6 +335,7 @@ async function callOpenAI({ apiKey, model, systemPrompt, messages }) {
       body: JSON.stringify({
         model,
         temperature: 0.7,
+        max_tokens: 1200,
         messages: [
           { role: 'system', content: systemPrompt },
           ...messages,
@@ -246,13 +344,22 @@ async function callOpenAI({ apiKey, model, systemPrompt, messages }) {
     },
   });
 
-  return data?.choices?.[0]?.message?.content?.trim() || 'No response returned.';
+  return {
+    content: data?.choices?.[0]?.message?.content?.trim() || 'No response returned.',
+    data,
+  };
 }
 
-async function callAnthropic({ apiKey, model, systemPrompt, messages }) {
+async function callAnthropic({ apiKey, model, systemPrompt, messages, signal }) {
+  const sanitizedMessages = sanitizeAnthropicMessages(messages);
+  if (!sanitizedMessages.length) {
+    throw new Error('Anthropic requires at least one user message.');
+  }
+
   const data = await requestProvider({
     label: 'Anthropic',
     apiKey,
+    signal,
     url: 'https://api.anthropic.com/v1/messages',
     init: {
       method: 'POST',
@@ -267,7 +374,7 @@ async function callAnthropic({ apiKey, model, systemPrompt, messages }) {
         model,
         max_tokens: 1024,
         system: systemPrompt,
-        messages: messages.map((message) => ({
+        messages: sanitizedMessages.map((message) => ({
           role: message.role,
           content: [{ type: 'text', text: message.content }],
         })),
@@ -275,16 +382,20 @@ async function callAnthropic({ apiKey, model, systemPrompt, messages }) {
     },
   });
 
-  return (data?.content || [])
-    .map((part) => part?.text || '')
-    .join('\n')
-    .trim() || 'No response returned.';
+  return {
+    content: (data?.content || [])
+      .map((part) => part?.text || '')
+      .join('\n')
+      .trim() || 'No response returned.',
+    data,
+  };
 }
 
-async function callGemini({ apiKey, model, systemPrompt, messages }) {
+async function callGemini({ apiKey, model, systemPrompt, messages, signal }) {
   const data = await requestProvider({
     label: 'Google Gemini',
     apiKey,
+    signal,
     url: `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
     init: {
       method: 'POST',
@@ -307,13 +418,25 @@ async function callGemini({ apiKey, model, systemPrompt, messages }) {
     },
   });
 
-  return (data?.candidates?.[0]?.content?.parts || [])
-    .map((part) => part?.text || '')
-    .join('\n')
-    .trim() || 'No response returned.';
+  return {
+    content: (data?.candidates?.[0]?.content?.parts || [])
+      .map((part) => part?.text || '')
+      .join('\n')
+      .trim() || 'No response returned.',
+    data,
+  };
 }
 
-export async function sendAiMessage({ profile, currencyInfo, mode, messages }) {
+export async function sendAiMessage({
+  profile,
+  currencyInfo,
+  convertAmount,
+  currencyCode,
+  currencySymbol,
+  mode,
+  messages,
+  signal,
+}) {
   const providerConfig = getAiProviderConfig(profile);
   const { provider } = providerConfig;
   if (!isKnownProvider(provider)) {
@@ -325,7 +448,11 @@ export async function sendAiMessage({ profile, currencyInfo, mode, messages }) {
 
   const normalizedMessages = normalizeMessages(messages).slice(-12);
   const systemPrompt = mode === 'focus'
-    ? buildFocusSystemPrompt(await buildWorkspaceSnapshot(profile, currencyInfo))
+    ? buildFocusSystemPrompt(await buildWorkspaceSnapshot(profile, currencyInfo, {
+      convertAmount,
+      currencyCode,
+      currencySymbol,
+    }))
     : buildGeneralSystemPrompt(profile);
 
   const request = {
@@ -333,32 +460,35 @@ export async function sendAiMessage({ profile, currencyInfo, mode, messages }) {
     model: providerConfig.model,
     systemPrompt,
     messages: normalizedMessages,
+    signal,
   };
 
-  let content = '';
+  let response;
   switch (provider) {
     case 'openai':
-      content = await callOpenAI(request);
+      response = await callOpenAI(request);
       break;
     case 'anthropic':
-      content = await callAnthropic(request);
+      response = await callAnthropic(request);
       break;
     case 'gemini':
-      content = await callGemini(request);
+      response = await callGemini(request);
       break;
     default:
       throw unsupportedProviderError(provider);
   }
 
   const promptChars = systemPrompt.length + normalizedMessages.reduce((sum, message) => sum + message.content.length, 0);
-  const completionChars = content.length;
+  const completionChars = response.content.length;
+  const estimatedUsage = {
+    promptTokens: Math.ceil(promptChars / 4),
+    completionTokens: Math.ceil(completionChars / 4),
+    totalTokens: Math.ceil((promptChars + completionChars) / 4),
+  };
+
   return {
-    content,
-    usage: {
-      promptTokens: Math.ceil(promptChars / 4),
-      completionTokens: Math.ceil(completionChars / 4),
-      totalTokens: Math.ceil((promptChars + completionChars) / 4),
-    },
+    content: response.content,
+    usage: extractUsage(provider, response.data, estimatedUsage),
   };
 }
 

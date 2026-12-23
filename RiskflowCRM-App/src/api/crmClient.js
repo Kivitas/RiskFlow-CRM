@@ -4,6 +4,7 @@ import { roundMoney } from "../lib/money.js";
 const STORAGE_PREFIX = "riskflow_crm";
 const BUSINESS_PROFILE_KEY = `${STORAGE_PREFIX}:business_profile:v1`;
 const SESSION_UNLOCK_KEY = `${STORAGE_PREFIX}:session_unlocked`;
+const AI_GENERAL_UNLOCK_KEY = `${STORAGE_PREFIX}:ai_general_unlocked`;
 const CURRENT_USER_KEY = `${STORAGE_PREFIX}:current_user_id`;
 const MIGRATION_FLAG_KEY = `${STORAGE_PREFIX}:migration:v4`;
 // Latest raw copies of stored values, written before any rewrite or import.
@@ -83,6 +84,11 @@ const defaultBusinessProfile = {
   bankSwift: "",
   enableLocalEncryption: true,
   encryptionKey: "",
+  notifyApprovals: true,
+  notifyConversions: true,
+  notifyLowStock: true,
+  notifyNewUsers: true,
+  notifyRiskChanges: true,
 };
 
 const initialData = Object.fromEntries(ENTITY_NAMES.map((name) => [name, []]));
@@ -146,8 +152,79 @@ const randomString = (length = 24) => {
   return Math.random().toString(36).slice(2).padEnd(length, "x").slice(0, length);
 };
 
+const newId = () => {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") {
+    const bytes = new Uint8Array(16);
+    crypto.getRandomValues(bytes);
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    const hex = Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+  }
+  return `${Date.now().toString(16)}-${randomString(12)}`;
+};
+
+const timingSafeEqual = (a, b) => {
+  if (typeof a !== "string" || typeof b !== "string") {
+    return false;
+  }
+  const maxLen = Math.max(a.length, b.length);
+  let diff = a.length ^ b.length;
+  for (let i = 0; i < maxLen; i += 1) {
+    const ca = i < a.length ? a.charCodeAt(i) : 0;
+    const cb = i < b.length ? b.charCodeAt(i) : 0;
+    diff |= ca ^ cb;
+  }
+  return diff === 0;
+};
+
+export const sanitizeUser = (user) => {
+  if (!user || typeof user !== "object") {
+    return user;
+  }
+  const copy = clone(user);
+  delete copy.password;
+  delete copy.password_hash;
+  return copy;
+};
+
+// Per-entity in-memory state for this page session.
+// corruptEntities: entities whose stored value failed to decode. Reads return [] for them,
+// and writes are refused (unless explicitly allowed) so the undecodable data is never overwritten.
+// verifiedRaw: last raw value known to decode, so unchanged data is not re-decrypted on every write.
+// decodedCache: cached decoded arrays keyed by entity name, validated against verifiedRaw.
+const corruptEntities = new Set();
+const verifiedRaw = new Map();
+const decodedCache = new Map();
+let seedInitialized = false;
+
+const invalidateAllCaches = () => {
+  decodedCache.clear();
+  verifiedRaw.clear();
+  corruptEntities.clear();
+  seedInitialized = false;
+};
+
+if (isBrowser) {
+  window.addEventListener("storage", (event) => {
+    if (event.key === null || event.key === BUSINESS_PROFILE_KEY) {
+      invalidateAllCaches();
+    } else if (event.key.startsWith(`${STORAGE_PREFIX}:`)) {
+      const entityName = event.key.slice(STORAGE_PREFIX.length + 1);
+      if (ENTITY_NAMES.includes(entityName)) {
+        decodedCache.delete(entityName);
+        verifiedRaw.delete(entityName);
+        corruptEntities.delete(entityName);
+      }
+    }
+  });
+}
+
 const ensureSeedData = () => {
-  if (!isBrowser) {
+  if (!isBrowser || seedInitialized) {
     return;
   }
 
@@ -157,23 +234,21 @@ const ensureSeedData = () => {
       window.localStorage.setItem(key, JSON.stringify(initialData[entityName]));
     }
   });
+  seedInitialized = true;
 };
 
-// Per-entity in-memory state for this page session.
-// corruptEntities: entities whose stored value failed to decode. Reads return [] for them,
-// and writes are refused (unless explicitly allowed) so the undecodable data is never overwritten.
-// verifiedRaw: last raw value known to decode, so unchanged data is not re-decrypted on every write.
-const corruptEntities = new Set();
-const verifiedRaw = new Map();
-
-const markVerified = (entityName, raw) => {
+const markVerified = (entityName, raw, records = undefined) => {
   verifiedRaw.set(entityName, raw);
   corruptEntities.delete(entityName);
+  if (records !== undefined) {
+    decodedCache.set(entityName, clone(records));
+  }
 };
 
 const markCorrupt = (entityName, error) => {
   corruptEntities.add(entityName);
   verifiedRaw.delete(entityName);
+  decodedCache.delete(entityName);
   console.error(
     `[crmClient] Stored ${entityName} data could not be decoded. Reads show no records and writes are blocked until the data is restored or erased.`,
     error
@@ -185,8 +260,8 @@ const assertWritable = (entityName, raw) => {
     return;
   }
   try {
-    parseStoredValue(raw);
-    markVerified(entityName, raw);
+    const records = parseStoredValue(raw);
+    markVerified(entityName, raw, records);
   } catch (error) {
     markCorrupt(entityName, error);
     throw new Error(
@@ -203,11 +278,16 @@ const readRecords = (entityName) => {
   ensureSeedData();
   const raw = window.localStorage.getItem(storageKey(entityName));
   if (!raw) {
+    decodedCache.delete(entityName);
+    verifiedRaw.delete(entityName);
     return [];
+  }
+  if (decodedCache.has(entityName) && verifiedRaw.get(entityName) === raw) {
+    return clone(decodedCache.get(entityName));
   }
   try {
     const records = parseStoredValue(raw);
-    markVerified(entityName, raw);
+    markVerified(entityName, raw, records);
     return records;
   } catch (error) {
     markCorrupt(entityName, error);
@@ -227,7 +307,7 @@ const writeRecords = (entityName, records, { overwriteCorrupt = false } = {}) =>
   }
   const serialized = serializeStoredValue(records);
   window.localStorage.setItem(key, serialized);
-  markVerified(entityName, serialized);
+  markVerified(entityName, serialized, records);
 };
 
 export const readBusinessProfile = () => {
@@ -327,31 +407,78 @@ const backupRawValues = () => {
   }
 };
 
-// Re-encrypts every entity from the previous profile's secret to the next one.
+// Re-encrypts every entity from the previous profile's secret to the next one atomically.
 // Entities that cannot be decoded with the previous secret are left byte-for-byte untouched.
+// A mid-loop write error (e.g. QuotaExceededError) rolls back every modified key so entities
+// are never left encrypted under mixed keys.
 const migrateStorageEncryption = (previousProfile, nextProfile) => {
   if (!isBrowser) {
     return;
   }
-  backupRawValues();
+
+  const previousRawByEntity = new Map();
+  const preparedByEntity = new Map();
+  const corruptDuringMigration = [];
+
   ENTITY_NAMES.forEach((entityName) => {
     const key = storageKey(entityName);
     const raw = window.localStorage.getItem(key);
     if (!raw) {
       return;
     }
+    previousRawByEntity.set(entityName, raw);
 
     let records;
     try {
       records = parseStoredValue(raw, getEncryptionSecret(previousProfile));
     } catch (error) {
-      markCorrupt(entityName, error);
+      corruptDuringMigration.push([entityName, error]);
       return;
     }
 
     const nextRaw = serializeStoredValue(records, nextProfile);
-    window.localStorage.setItem(key, nextRaw);
-    markVerified(entityName, nextRaw);
+    preparedByEntity.set(entityName, { raw: nextRaw, records });
+  });
+
+  const writtenEntities = [];
+  try {
+    preparedByEntity.forEach(({ raw: nextRaw }, entityName) => {
+      window.localStorage.setItem(storageKey(entityName), nextRaw);
+      writtenEntities.push(entityName);
+    });
+  } catch (error) {
+    writtenEntities.forEach((entityName) => {
+      const originalRaw = previousRawByEntity.get(entityName);
+      if (originalRaw !== undefined) {
+        try {
+          window.localStorage.setItem(storageKey(entityName), originalRaw);
+        } catch {
+          // Best-effort rollback
+        }
+      }
+    });
+    ENTITY_NAMES.forEach((entityName) => {
+      try {
+        window.localStorage.removeItem(`${BACKUP_PREFIX}:mig_${entityName}`);
+      } catch {
+        // ignore
+      }
+    });
+    throw error;
+  }
+
+  corruptDuringMigration.forEach(([entityName, error]) => {
+    markCorrupt(entityName, error);
+  });
+  preparedByEntity.forEach(({ raw: nextRaw, records }, entityName) => {
+    markVerified(entityName, nextRaw, records);
+  });
+  ENTITY_NAMES.forEach((entityName) => {
+    try {
+      window.localStorage.removeItem(`${BACKUP_PREFIX}:mig_${entityName}`);
+    } catch {
+      // ignore
+    }
   });
 };
 
@@ -429,7 +556,7 @@ const setCurrentUserId = (id) => {
 
 const createTimestampedRecord = (data) => ({
   ...data,
-  id: crypto.randomUUID(),
+  id: newId(),
   created_date: nowIso(),
   updated_date: nowIso(),
 });
@@ -524,19 +651,42 @@ const recordAuditBestEffort = (entry) => {
   }
 };
 
-const createNotification = ({ title, message, type = "info", targetRole = "all", targetUserId = "" }) => {
+const createNotification = ({ title, message, type = "info", targetRole = "all", targetUserId = "", prefKey = null }) => {
+  if (prefKey) {
+    const profile = readBusinessProfile();
+    if (profile[prefKey] === false) {
+      return null;
+    }
+  }
   const notifications = readRecords("Notification");
-  notifications.unshift(
-    createTimestampedRecord({
-      title,
-      message,
-      type,
-      target_role: targetRole,
-      target_user_id: targetUserId,
-      read: false,
-    })
-  );
+  const record = createTimestampedRecord({
+    title,
+    message,
+    type,
+    target_role: targetRole,
+    target_user_id: targetUserId,
+    read: false,
+  });
+  notifications.unshift(record);
   writeRecords("Notification", notifications.slice(0, 200));
+  return record;
+};
+
+const maybeNotifyLowStock = (previousProduct, nextProduct) => {
+  if (!nextProduct) {
+    return;
+  }
+  const prevQty = Number(previousProduct?.stock_quantity ?? Number.POSITIVE_INFINITY);
+  const nextQty = Number(nextProduct.stock_quantity || 0);
+  const reorderLevel = Number(nextProduct.reorder_level || 0);
+  if (nextQty <= reorderLevel && prevQty > reorderLevel) {
+    createNotification({
+      title: nextQty <= 0 ? "Out of stock alert" : "Low stock alert",
+      message: `${nextProduct.name || "Product"} stock is at ${nextQty} (reorder level ${reorderLevel}).`,
+      type: nextQty <= 0 ? "error" : "warning",
+      prefKey: "notifyLowStock",
+    });
+  }
 };
 
 const escapeRegExp = (value) => String(value).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -765,7 +915,7 @@ export async function verifyPassword(password, storedHash) {
     const hash = Array.from(new Uint8Array(bits))
       .map((byte) => byte.toString(16).padStart(2, "0"))
       .join("");
-    return hash === expected;
+    return timingSafeEqual(hash, expected);
   }
 
   const legacyHash = await (async () => {
@@ -779,7 +929,7 @@ export async function verifyPassword(password, storedHash) {
       .map((byte) => byte.toString(16).padStart(2, "0"))
       .join("");
   })();
-  return legacyHash !== null && legacyHash === storedHash;
+  return legacyHash !== null && timingSafeEqual(legacyHash, storedHash);
 }
 
 const normalizeProduct = (data) => {
@@ -1020,7 +1170,36 @@ const createApprovalRequest = ({ entityType, entityId, title, amount, threshold,
     message: `${title} requires approval before completion.`,
     type: "warning",
     targetRole: requestedRole,
+    prefKey: "notifyApprovals",
   });
+};
+
+const removeOrphanedApprovals = (entityType, entityId) => {
+  const requests = readRecords("ApprovalRequest");
+  const kept = requests.filter(
+    (req) => !(req.entity_type === entityType && req.entity_id === entityId && req.status === "pending")
+  );
+  if (kept.length !== requests.length) {
+    writeRecords("ApprovalRequest", kept);
+  }
+};
+
+const syncPendingApprovalRequest = ({ entityType, entityId, title, amount, threshold, requestedRole = "admin" }) => {
+  const requests = readRecords("ApprovalRequest");
+  const numericAmount = roundMoney(amount);
+  const existingIndex = requests.findIndex(
+    (req) => req.entity_type === entityType && req.entity_id === entityId && req.status === "pending"
+  );
+  if (existingIndex >= 0) {
+    requests[existingIndex] = updateTimestampedRecord(requests[existingIndex], {
+      title,
+      amount: numericAmount,
+      threshold: Number(threshold || 0),
+    });
+    writeRecords("ApprovalRequest", requests);
+  } else {
+    createApprovalRequest({ entityType, entityId, title, amount: numericAmount, threshold, requestedRole });
+  }
 };
 
 const syncSalesOrderPayments = (orderId) => {
@@ -1184,10 +1363,45 @@ const createEntityStore = (entityName) => ({
   },
 });
 
+const isHighRiskSeverity = (severity) => severity === "high" || severity === "critical";
+
+const baseRiskAssessmentStore = createEntityStore("RiskAssessment");
+
 const entities = {
   Contact: createEntityStore("Contact"),
   Deal: createEntityStore("Deal"),
-  RiskAssessment: createEntityStore("RiskAssessment"),
+  RiskAssessment: {
+    ...baseRiskAssessmentStore,
+    async create(data) {
+      const record = await baseRiskAssessmentStore.create(data);
+      if (isHighRiskSeverity(record.severity)) {
+        createNotification({
+          title: `Risk flagged (${record.severity})`,
+          message: `${record.title || "Risk assessment"} was logged as ${record.severity} severity.`,
+          type: record.severity === "critical" ? "error" : "warning",
+          prefKey: "notifyRiskChanges",
+        });
+      }
+      return record;
+    },
+    async update(id, data) {
+      const existing = readRecords("RiskAssessment").find((item) => item.id === id);
+      const updated = await baseRiskAssessmentStore.update(id, data);
+      if (
+        existing &&
+        updated.severity !== existing.severity &&
+        isHighRiskSeverity(updated.severity)
+      ) {
+        createNotification({
+          title: `Risk escalated (${updated.severity})`,
+          message: `${updated.title || "Risk assessment"} changed from ${existing.severity || "unknown"} to ${updated.severity}.`,
+          type: updated.severity === "critical" ? "error" : "warning",
+          prefKey: "notifyRiskChanges",
+        });
+      }
+      return updated;
+    },
+  },
   OnboardingClient: createEntityStore("OnboardingClient"),
   Activity: createEntityStore("Activity"),
   Product: createEntityStore("Product"),
@@ -1242,6 +1456,391 @@ const parseBackupPayload = (snapshot) => {
   return result;
 };
 
+const offsetLocalDate = (daysOffset) => {
+  const date = new Date();
+  date.setDate(date.getDate() + daysOffset);
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
+  return `${year}-${month}-${day}`;
+};
+
+/**
+ * Populates the workspace with realistic B2B CRM sample data.
+ * Idempotent by default: skips any entity collection that already has records unless `{ force: true }`.
+ * Returns an object with the count of created items per collection and `total`.
+ */
+const seedDemoDataInternal = async ({ force = false } = {}) => {
+  const counts = {
+    warehouses: 0,
+    suppliers: 0,
+    contacts: 0,
+    deals: 0,
+    onboardingClients: 0,
+    riskAssessments: 0,
+    products: 0,
+    sales: 0,
+    quotes: 0,
+    salesOrders: 0,
+    payments: 0,
+    purchaseOrders: 0,
+    expenses: 0,
+    activities: 0,
+    total: 0,
+  };
+
+  const shouldSeed = (entityName) => force || readRecords(entityName).length === 0;
+  const profile = readBusinessProfile();
+
+  // 1. Warehouses (3)
+  let warehouses = readRecords("Warehouse");
+  if (shouldSeed("Warehouse")) {
+    const newWarehouses = [
+      { name: "North American Hub", code: "NA-HUB", location: "Chicago, IL", manager_name: "Elena Rostova", status: "active" },
+      { name: "EMEA Distribution Center", code: "EMEA-DC", location: "Rotterdam, NL", manager_name: "Henrik Lindqvist", status: "active" },
+      { name: "APAC Fulfillment Depot", code: "APAC-FD", location: "Singapore", manager_name: "Kenji Takahashi", status: "active" },
+    ].map(createTimestampedRecord);
+    warehouses = force ? [...warehouses, ...newWarehouses] : newWarehouses;
+    writeRecords("Warehouse", warehouses);
+    counts.warehouses = newWarehouses.length;
+  }
+
+  // 2. Suppliers (3)
+  let suppliers = readRecords("Supplier");
+  if (shouldSeed("Supplier")) {
+    const newSuppliers = [
+      { name: "Apex Silicon Systems", contact_name: "David Mercer", email: "orders@apexsilicon.example", phone: "+1 312 555 0148", category: "hardware", payment_terms: "Net 30", status: "active" },
+      { name: "Nordic Cloud Logistics", contact_name: "Sofia Berg", email: "billing@nordiccloud.example", phone: "+31 10 555 0192", category: "logistics", payment_terms: "Net 45", status: "active" },
+      { name: "Meridian Compliance Partners", contact_name: "Priya Nair", email: "accounts@meridiancomp.example", phone: "+65 6555 0134", category: "compliance", payment_terms: "Net 15", status: "active" },
+    ].map((item) => createTimestampedRecord(normalizeSupplier(item)));
+    suppliers = force ? [...suppliers, ...newSuppliers] : newSuppliers;
+    writeRecords("Supplier", suppliers);
+    counts.suppliers = newSuppliers.length;
+  }
+
+  // 3. Contacts (8)
+  let contacts = readRecords("Contact");
+  if (shouldSeed("Contact")) {
+    const newContacts = [
+      { first_name: "Rachel", last_name: "Lin", email: "rachel.lin@vanguardfin.example", phone: "+1 415 555 0101", company: "Vanguard Financial Group", job_title: "VP of Risk Operations", status: "customer", source: "referral", lifetime_value: 145000, notes: "Key enterprise sponsor for Q4 compliance rollout." },
+      { first_name: "Marcus", last_name: "Vance", email: "m.vance@heliosenergy.example", phone: "+1 713 555 0114", company: "Helios Energy Corp", job_title: "Chief Procurement Officer", status: "customer", source: "event", lifetime_value: 98500, notes: "Prefers consolidated quarterly invoicing." },
+      { first_name: "Claire", last_name: "Dupont", email: "claire.dupont@atelierbank.example", phone: "+33 1 55 50 01 23", company: "Atelier Private Bank", job_title: "Head of KYC", status: "prospect", source: "website", lifetime_value: 0, notes: "Evaluating automated onboarding workflow." },
+      { first_name: "Arjun", last_name: "Mehta", email: "arjun@kestrelhealth.example", phone: "+91 80 5550 0189", company: "Kestrel Health Systems", job_title: "Director of Security", status: "prospect", source: "cold_call", lifetime_value: 0, notes: "Technical review scheduled next week." },
+      { first_name: "Hannah", last_name: "Kowalski", email: "h.kowalski@balticfreight.example", phone: "+48 22 555 0166", company: "Baltic Freight SA", job_title: "Operations Manager", status: "lead", source: "social_media", lifetime_value: 0, notes: "Downloaded supply-chain risk checklist." },
+      { first_name: "Tomas", last_name: "Herrera", email: "therrera@andestrade.example", phone: "+56 2 5550 0177", company: "Andes Trade Holdings", job_title: "Finance Controller", status: "customer", source: "referral", lifetime_value: 64200, notes: "Expanding into two additional warehouses." },
+      { first_name: "Mei", last_name: "Zhou", email: "mei.zhou@pacificsemi.example", phone: "+65 6555 0155", company: "Pacific Semiconductors", job_title: "Supply Chain Lead", status: "lead", source: "event", lifetime_value: 0, notes: "Met at APAC Risk & Ops Summit." },
+      { first_name: "Liam", last_name: "O'Connor", email: "liam@emeraldfund.example", phone: "+353 1 555 0199", company: "Emerald Capital Fund", job_title: "Managing Partner", status: "churned", source: "other", lifetime_value: 28000, notes: "Paused subscription pending fund restructuring." },
+    ].map(createTimestampedRecord);
+    contacts = force ? [...contacts, ...newContacts] : newContacts;
+    writeRecords("Contact", contacts);
+    counts.contacts = newContacts.length;
+  }
+
+  // 4. Deals (6 across all 5 stages)
+  let deals = readRecords("Deal");
+  if (shouldSeed("Deal")) {
+    const c = (idx) => contacts[idx] || {};
+    const cName = (idx) => `${c(idx).first_name || ""} ${c(idx).last_name || ""}`.trim();
+    const newDeals = [
+      { title: "Atelier Bank KYC Automation", value: 84000, probability: 25, stage: "discovery", priority: "high", contact_id: c(2).id || "", contact_name: cName(2), expected_close_date: offsetLocalDate(45), notes: "Scoping multi-jurisdiction verification rules." },
+      { title: "Kestrel Health Compliance Suite", value: 52000, probability: 35, stage: "discovery", priority: "medium", contact_id: c(3).id || "", contact_name: cName(3), expected_close_date: offsetLocalDate(52), notes: "Initial architecture walkthrough complete." },
+      { title: "Baltic Freight Fleet Telemetry", value: 41500, probability: 55, stage: "proposal", priority: "medium", contact_id: c(4).id || "", contact_name: cName(4), expected_close_date: offsetLocalDate(28), notes: "Formal pricing proposal delivered." },
+      { title: "Vanguard Enterprise Renewal", value: 120000, probability: 80, stage: "negotiation", priority: "high", contact_id: c(0).id || "", contact_name: cName(0), expected_close_date: offsetLocalDate(12), notes: "Legal redlines nearly finalized." },
+      { title: "Helios Global Risk Rollout", value: 96000, probability: 100, stage: "closed_won", priority: "high", contact_id: c(1).id || "", contact_name: cName(1), expected_close_date: offsetLocalDate(-10), notes: "Signed 24-month master services agreement." },
+      { title: "Emerald Fund Legacy Migration", value: 33000, probability: 0, stage: "closed_lost", priority: "low", contact_id: c(7).id || "", contact_name: cName(7), expected_close_date: offsetLocalDate(-18), notes: "Budget deferred to next fiscal year." },
+    ].map(createTimestampedRecord);
+    deals = force ? [...deals, ...newDeals] : newDeals;
+    writeRecords("Deal", deals);
+    counts.deals = newDeals.length;
+  }
+
+  // 5. Onboarding Clients (4 at different KYC stages)
+  if (shouldSeed("OnboardingClient")) {
+    const newClients = [
+      { client_name: "Nadia Al-Mansoor", company: "Crescent Treasury Partners", email: "nadia@crescenttreasury.example", phone: "+971 4 555 0141", nationality: "Emirati", date_of_birth: "1986-04-12", id_number: "AE-8841209", investment_amount: 450000, risk_profile: "moderate", source_of_funds: "Institutional equity", onboarding_stage: "intake", priority: "high", kyc_status: "pending", assigned_to: "Elena Rostova", documents_required: 5, target_completion_date: offsetLocalDate(21), notes: "Awaiting corporate charter upload." },
+      { client_name: "Soren Bakke", company: "Fjord Maritime Ventures", email: "soren@fjordmaritime.example", phone: "+47 21 555 0133", nationality: "Norwegian", date_of_birth: "1979-11-03", id_number: "NO-5520194", investment_amount: 780000, risk_profile: "conservative", source_of_funds: "Operating revenue", onboarding_stage: "kyc_verification", priority: "medium", kyc_status: "in_review", assigned_to: "Henrik Lindqvist", documents_required: 6, target_completion_date: offsetLocalDate(10), notes: "Beneficial ownership checks underway." },
+      { client_name: "Gabriela Silva", company: "Solstice Capital Brasil", email: "gsilva@solsticecap.example", phone: "+55 11 5550 0162", nationality: "Brazilian", date_of_birth: "1988-08-27", id_number: "BR-3310948", investment_amount: 320000, risk_profile: "aggressive", source_of_funds: "Private capital pool", onboarding_stage: "document_collection", priority: "high", kyc_status: "rejected", assigned_to: "Priya Nair", documents_required: 4, target_completion_date: offsetLocalDate(-3), notes: "Tax residency certificate expired; resubmission requested." },
+      { client_name: "Julian Brooks", company: "Harborview Asset Mgmt", email: "jbrooks@harborview.example", phone: "+44 20 7555 0188", nationality: "British", date_of_birth: "1981-02-19", id_number: "UK-9914275", investment_amount: 1200000, risk_profile: "moderate", source_of_funds: "Fund subscriptions", onboarding_stage: "completed", priority: "low", kyc_status: "approved", assigned_to: "Elena Rostova", documents_required: 5, target_completion_date: offsetLocalDate(-15), notes: "Fully verified and active." },
+    ].map(createTimestampedRecord);
+    const existing = readRecords("OnboardingClient");
+    writeRecords("OnboardingClient", force ? [...existing, ...newClients] : newClients);
+    counts.onboardingClients = newClients.length;
+  }
+
+  // 6. Risk Assessments (6 spanning low -> critical, mix of overdue & upcoming review dates)
+  if (shouldSeed("RiskAssessment")) {
+    const newRisks = [
+      { title: "Single-Source Chip Supply Delay", category: "operational", severity: "critical", likelihood: "likely", impact_score: 9, status: "mitigating", owner: "Kenji Takahashi", review_date: offsetLocalDate(-12), description: "Primary silicon vendor faces 6-week fab turnaround backlog.", mitigation_plan: "Qualifying secondary distributor and raising safety stock buffer." },
+      { title: "Cross-Border AML Rule Update", category: "compliance", severity: "high", likelihood: "almost_certain", impact_score: 8, status: "analyzing", owner: "Priya Nair", review_date: offsetLocalDate(-5), description: "Updated regional beneficial ownership disclosure standards effective next quarter.", mitigation_plan: "Updating KYC intake templates and automated screening rules." },
+      { title: "FX Volatility in EUR/USD Contracts", category: "market", severity: "high", likelihood: "possible", impact_score: 7, status: "identified", owner: "Elena Rostova", review_date: offsetLocalDate(7), description: "Unhedged multi-year EMEA contracts exposed to currency swings.", mitigation_plan: "Evaluating 6-month forward hedging thresholds with treasury." },
+      { title: "Extended Receivable Days (Net 60)", category: "liquidity", severity: "medium", likelihood: "possible", impact_score: 6, status: "mitigating", owner: "Tomas Herrera", review_date: offsetLocalDate(18), description: "Two large energy accounts shifted to longer settlement cycles.", mitigation_plan: "Offering 1.5% early payment discount and automated dunning alerts." },
+      { title: "Enterprise Customer Credit Exposure", category: "credit", severity: "medium", likelihood: "unlikely", impact_score: 5, status: "accepted", owner: "Henrik Lindqvist", review_date: offsetLocalDate(35), description: "Concentration risk in top 3 accounts representing 42% of ARR.", mitigation_plan: "Quarterly credit monitoring and balanced pipeline diversification." },
+      { title: "Minor Documentation Formatting Drift", category: "strategic", severity: "low", likelihood: "rare", impact_score: 2, status: "resolved", owner: "Elena Rostova", review_date: offsetLocalDate(60), description: "Inconsistent invoice footer disclaimers across regional templates.", mitigation_plan: "Standardized invoice footer fields in workspace settings." },
+    ].map(createTimestampedRecord);
+    const existing = readRecords("RiskAssessment");
+    writeRecords("RiskAssessment", force ? [...existing, ...newRisks] : newRisks);
+    counts.riskAssessments = newRisks.length;
+  }
+
+  // 7. Products (8: 5 healthy, 2 low-stock, 1 out-of-stock)
+  let products = readRecords("Product");
+  if (shouldSeed("Product")) {
+    const wh = (idx) => warehouses[idx % Math.max(warehouses.length, 1)] || { id: "", name: "Main Warehouse" };
+    const skuSuffix = force ? `-${randomString(3).toUpperCase()}` : "";
+    const newProducts = [
+      { name: "RiskCore Analytics Suite", sku: `RF-RCS-100${skuSuffix}`, category: "analytics", unit_price: 2400, cost_price: 620, stock_quantity: 45, reorder_level: 10, status: "active", warehouse_id: wh(0).id, warehouse_name: wh(0).name },
+      { name: "KYC AutoVerify Module", sku: `RF-KYC-210${skuSuffix}`, category: "compliance", unit_price: 1850, cost_price: 490, stock_quantity: 32, reorder_level: 8, status: "active", warehouse_id: wh(1).id, warehouse_name: wh(1).name },
+      { name: "Hardware Security Token Pro", sku: `RF-HST-305${skuSuffix}`, category: "hardware", unit_price: 145, cost_price: 68, stock_quantity: 120, reorder_level: 25, status: "active", warehouse_id: wh(0).id, warehouse_name: wh(0).name },
+      { name: "Encrypted Edge Gateway", sku: `RF-EEG-420${skuSuffix}`, category: "hardware", unit_price: 980, cost_price: 510, stock_quantity: 28, reorder_level: 10, status: "active", warehouse_id: wh(2).id, warehouse_name: wh(2).name },
+      { name: "AuditTrail Compliance Pack", sku: `RF-ATC-515${skuSuffix}`, category: "software", unit_price: 1290, cost_price: 310, stock_quantity: 60, reorder_level: 12, status: "active", warehouse_id: wh(1).id, warehouse_name: wh(1).name },
+      // 2 low-stock items (0 < stock_quantity <= reorder_level)
+      { name: "Smart Sensor Node v4", sku: `RF-SSN-601${skuSuffix}`, category: "hardware", unit_price: 320, cost_price: 175, stock_quantity: 4, reorder_level: 15, status: "active", warehouse_id: wh(2).id, warehouse_name: wh(2).name },
+      { name: "Cold-Chain Data Logger", sku: `RF-CDL-702${skuSuffix}`, category: "hardware", unit_price: 210, cost_price: 112, stock_quantity: 3, reorder_level: 10, status: "active", warehouse_id: wh(0).id, warehouse_name: wh(0).name },
+      // 1 out-of-stock item (stock_quantity === 0)
+      { name: "Biometric Reader Terminal", sku: `RF-BRT-899${skuSuffix}`, category: "hardware", unit_price: 760, cost_price: 420, stock_quantity: 0, reorder_level: 8, status: "active", warehouse_id: wh(1).id, warehouse_name: wh(1).name },
+    ].map((item) => createTimestampedRecord({
+      ...item,
+      inventory_value: roundMoney(item.stock_quantity * item.cost_price),
+    }));
+    products = force ? [...products, ...newProducts] : newProducts;
+    writeRecords("Product", products);
+    counts.products = newProducts.length;
+  }
+
+  // 8. Sales (6) — recorded with final demo stock already reflected above
+  if (shouldSeed("Sale") && products.length > 0) {
+    const p = (idx) => products[idx % products.length];
+    const cName = (idx) => {
+      const contact = contacts[idx % Math.max(contacts.length, 1)];
+      return contact ? `${contact.first_name || ""} ${contact.last_name || ""}`.trim() : "Enterprise Client";
+    };
+    const newSales = [
+      { prodIdx: 0, qty: 4, custIdx: 0, daysAgo: 2, payment_status: "paid", channel: "direct" },
+      { prodIdx: 1, qty: 3, custIdx: 1, daysAgo: 6, payment_status: "paid", channel: "renewal" },
+      { prodIdx: 2, qty: 18, custIdx: 5, daysAgo: 9, payment_status: "paid", channel: "partner" },
+      { prodIdx: 3, qty: 5, custIdx: 2, daysAgo: 14, payment_status: "pending", channel: "direct" },
+      { prodIdx: 4, qty: 2, custIdx: 3, daysAgo: 21, payment_status: "paid", channel: "online" },
+      { prodIdx: 5, qty: 6, custIdx: 4, daysAgo: 27, payment_status: "paid", channel: "direct" },
+    ].map(({ prodIdx, qty, custIdx, daysAgo, payment_status, channel }) => {
+      const product = p(prodIdx);
+      const unitPrice = roundMoney(product.unit_price || 0);
+      return createTimestampedRecord({
+        product_id: product.id,
+        product_name: product.name,
+        warehouse_id: product.warehouse_id || "",
+        warehouse_name: product.warehouse_name || "",
+        customer_name: cName(custIdx),
+        quantity: qty,
+        unit_price: unitPrice,
+        total_amount: roundMoney(qty * unitPrice),
+        sale_date: offsetLocalDate(-daysAgo),
+        payment_status,
+        channel,
+      });
+    });
+    const existing = readRecords("Sale");
+    writeRecords("Sale", force ? [...newSales, ...existing] : newSales);
+    counts.sales = newSales.length;
+  }
+
+  // 9. Quotes (4)
+  if (shouldSeed("Quote")) {
+    const c = (idx) => contacts[idx % Math.max(contacts.length, 1)] || {};
+    const cName = (idx) => `${c(idx).first_name || ""} ${c(idx).last_name || ""}`.trim() || "Client";
+    const quoteSpecs = [
+      { title: "Q4 Analytics Expansion", contactIdx: 0, subtotal: 14400, tax_rate: 8, discount_amount: 400, status: "sent", daysAgo: 5 },
+      { title: "KYC Suite Pilot Package", contactIdx: 2, subtotal: 9250, tax_rate: 10, discount_amount: 0, status: "draft", daysAgo: 3 },
+      { title: "Warehouse Sensor Upgrade", contactIdx: 5, subtotal: 18600, tax_rate: 7.5, discount_amount: 600, status: "accepted", daysAgo: 16 },
+      { title: "Annual Hardware Refresh", contactIdx: 1, subtotal: 21500, tax_rate: 5, discount_amount: 500, status: "sent", daysAgo: 11 },
+    ];
+    const newQuotes = quoteSpecs.map((spec) => {
+      const totals = computeDocumentTotals(spec, profile);
+      return createTimestampedRecord({
+        document_number: nextDocumentNumber(profile.quotePrefix || "QT", "Quote"),
+        title: spec.title,
+        contact_id: c(spec.contactIdx).id || "",
+        customer_name: cName(spec.contactIdx),
+        quote_date: offsetLocalDate(-spec.daysAgo),
+        valid_until: offsetLocalDate(30 - spec.daysAgo),
+        status: spec.status,
+        subtotal: totals.subtotal,
+        tax_rate: totals.taxRate,
+        tax_amount: totals.taxAmount,
+        discount_amount: totals.discountAmount,
+        total_amount: totals.totalAmount,
+        approval_status: initialApprovalStatus(totals.totalAmount, profile.quoteApprovalThreshold),
+      });
+    });
+    const existing = readRecords("Quote");
+    writeRecords("Quote", force ? [...newQuotes, ...existing] : newQuotes);
+    counts.quotes = newQuotes.length;
+  }
+
+  // 10. Sales Orders (4)
+  let salesOrders = readRecords("SalesOrder");
+  let newlyCreatedOrders = [];
+  if (shouldSeed("SalesOrder")) {
+    const c = (idx) => contacts[idx % Math.max(contacts.length, 1)] || {};
+    const cName = (idx) => `${c(idx).first_name || ""} ${c(idx).last_name || ""}`.trim() || "Client";
+    const orderSpecs = [
+      { title: "Vanguard Token Order", contactIdx: 0, subtotal: 12000, tax_rate: 0, discount_amount: 0, status: "completed", daysAgo: 20 },
+      { title: "Helios Risk Module Rollout", contactIdx: 1, subtotal: 18500, tax_rate: 0, discount_amount: 500, status: "confirmed", daysAgo: 12 },
+      { title: "Andes Telemetry Starter", contactIdx: 5, subtotal: 8400, tax_rate: 0, discount_amount: 0, status: "confirmed", daysAgo: 7 },
+      { title: "Kestrel Compliance Bundle", contactIdx: 3, subtotal: 6500, tax_rate: 0, discount_amount: 0, status: "draft", daysAgo: 2 },
+    ];
+    newlyCreatedOrders = orderSpecs.map((spec) => {
+      const totals = computeDocumentTotals(spec, profile);
+      return createTimestampedRecord({
+        document_number: nextDocumentNumber(profile.orderPrefix || "SO", "SalesOrder"),
+        title: spec.title,
+        contact_id: c(spec.contactIdx).id || "",
+        customer_name: cName(spec.contactIdx),
+        order_date: offsetLocalDate(-spec.daysAgo),
+        due_date: offsetLocalDate(30 - spec.daysAgo),
+        status: spec.status,
+        subtotal: totals.subtotal,
+        tax_rate: totals.taxRate,
+        tax_amount: totals.taxAmount,
+        discount_amount: totals.discountAmount,
+        total_amount: totals.totalAmount,
+        collected_amount: 0,
+        balance_due: totals.totalAmount,
+        payment_status: "unpaid",
+      });
+    });
+    salesOrders = force ? [...newlyCreatedOrders, ...salesOrders] : newlyCreatedOrders;
+    writeRecords("SalesOrder", salesOrders);
+    counts.salesOrders = newlyCreatedOrders.length;
+  }
+
+  // 11. Payments (4)
+  if (shouldSeed("Payment")) {
+    const ordersForPayments = newlyCreatedOrders.length > 0 ? newlyCreatedOrders : salesOrders;
+    const o = (idx) => ordersForPayments[idx];
+    const paymentSpecs = [
+      { order: o(0), amount: 12000, method: "bank_transfer", daysAgo: 18 },
+      { order: o(1), amount: 10000, method: "wire", daysAgo: 9 },
+      { order: o(1), amount: 3000, method: "bank_transfer", daysAgo: 4 },
+      { order: o(2), amount: 4200, method: "card", daysAgo: 3 },
+    ];
+    const newPayments = paymentSpecs.map((spec) => createTimestampedRecord({
+      document_number: nextDocumentNumber(profile.paymentPrefix || "PAY", "Payment"),
+      reference_type: spec.order ? "sales_order" : "manual",
+      reference_id: spec.order?.id || "",
+      customer_name: spec.order?.customer_name || "Enterprise Account",
+      amount: roundMoney(spec.amount),
+      payment_date: offsetLocalDate(-spec.daysAgo),
+      method: spec.method,
+      status: "received",
+    }));
+    const existing = readRecords("Payment");
+    writeRecords("Payment", force ? [...newPayments, ...existing] : newPayments);
+    counts.payments = newPayments.length;
+
+    const touchedOrderIds = new Set(newPayments.map((p) => p.reference_id).filter(Boolean));
+    touchedOrderIds.forEach((orderId) => syncSalesOrderPayments(orderId));
+  }
+
+  // 12. Purchase Orders (4)
+  if (shouldSeed("PurchaseOrder") && suppliers.length > 0 && products.length > 0) {
+    const s = (idx) => suppliers[idx % suppliers.length];
+    const p = (idx) => products[idx % products.length];
+    const poSpecs = [
+      { supIdx: 0, prodIdx: 5, qty: 25, unitCost: 175, status: "ordered", daysAgo: 4, payment_status: "pending" },
+      { supIdx: 0, prodIdx: 7, qty: 15, unitCost: 420, status: "ordered", daysAgo: 8, payment_status: "partially_paid" },
+      { supIdx: 1, prodIdx: 2, qty: 40, unitCost: 68, status: "received", daysAgo: 19, payment_status: "paid" },
+      { supIdx: 2, prodIdx: 4, qty: 10, unitCost: 310, status: "draft", daysAgo: 1, payment_status: "pending" },
+    ];
+    const newPos = poSpecs.map((spec) => {
+      const supplier = s(spec.supIdx);
+      const product = p(spec.prodIdx);
+      const total = roundMoney(spec.qty * spec.unitCost);
+      const approvalStatus = initialApprovalStatus(total, profile.purchaseApprovalThreshold);
+      return createTimestampedRecord({
+        supplier_id: supplier.id,
+        supplier_name: supplier.name,
+        product_id: product.id,
+        product_name: product.name,
+        warehouse_id: product.warehouse_id || "",
+        warehouse_name: product.warehouse_name || "",
+        quantity: spec.qty,
+        unit_cost: roundMoney(spec.unitCost),
+        total_amount: total,
+        order_date: offsetLocalDate(-spec.daysAgo),
+        expected_date: offsetLocalDate(14 - spec.daysAgo),
+        status: spec.status,
+        payment_status: spec.payment_status,
+        approval_status: approvalStatus,
+        stock_applied: spec.status === "received" && isApprovedStatus(approvalStatus),
+      });
+    });
+    const existing = readRecords("PurchaseOrder");
+    writeRecords("PurchaseOrder", force ? [...newPos, ...existing] : newPos);
+    counts.purchaseOrders = newPos.length;
+  }
+
+  // 13. Expenses (6)
+  if (shouldSeed("Expense")) {
+    const newExpenses = [
+      { title: "Cloud Infrastructure Hosting", category: "software", amount: 2450, expense_date: offsetLocalDate(-3), payment_status: "paid", vendor: "Nimbus Cloud" },
+      { title: "EMEA Freight Insurance", category: "logistics", amount: 1680, expense_date: offsetLocalDate(-7), payment_status: "paid", vendor: "Nordic Cloud Logistics" },
+      { title: "Quarterly Compliance Audit", category: "operations", amount: 4200, expense_date: offsetLocalDate(-11), payment_status: "pending", vendor: "Meridian Compliance Partners" },
+      { title: "APAC Risk Summit Sponsorship", category: "marketing", amount: 3800, expense_date: offsetLocalDate(-15), payment_status: "paid", vendor: "Apex Events" },
+      { title: "Chicago Hub Lease", category: "rent", amount: 4900, expense_date: offsetLocalDate(-22), payment_status: "scheduled", vendor: "Midwest Industrial REIT" },
+      { title: "Fiber Connectivity & Backup", category: "utilities", amount: 640, expense_date: offsetLocalDate(-25), payment_status: "paid", vendor: "MetroNet Telecom" },
+    ].map((item) => {
+      const normalized = normalizeExpense(item);
+      return createTimestampedRecord({
+        ...normalized,
+        approval_status: initialApprovalStatus(normalized.amount, profile.expenseApprovalThreshold),
+      });
+    });
+    const existing = readRecords("Expense");
+    writeRecords("Expense", force ? [...newExpenses, ...existing] : newExpenses);
+    counts.expenses = newExpenses.length;
+  }
+
+  // 14. Activities (8)
+  if (shouldSeed("Activity")) {
+    const c = (idx) => contacts[idx % Math.max(contacts.length, 1)] || {};
+    const cName = (idx) => `${c(idx).first_name || ""} ${c(idx).last_name || ""}`.trim() || "Client";
+    const newActivities = [
+      { title: "Quarterly business review call", type: "call", description: "Reviewed SLA metrics and upcoming renewal scope.", related_id: c(0).id || "", related_name: cName(0) },
+      { title: "Sent redlined MSA to legal", type: "email", description: "Shared updated liability cap wording for Vanguard renewal.", related_id: c(0).id || "", related_name: cName(0) },
+      { title: "Completed KYC demo session", type: "meeting", description: "Walked through automated document screening workflow.", related_id: c(2).id || "", related_name: cName(2) },
+      { title: "Uploaded signed Helios agreement", type: "note", description: "Archived executed 24-month contract in compliance vault.", related_id: c(1).id || "", related_name: cName(1) },
+      { title: "Security questionnaire follow-up", type: "email", description: "Provided SOC 2 summary and encryption architecture doc.", related_id: c(3).id || "", related_name: cName(3) },
+      { title: "Scheduled warehouse kickoff", type: "meeting", description: "Aligning Rotterdam & Chicago stock threshold rules.", related_id: c(5).id || "", related_name: cName(5) },
+      { title: "Introductory discovery call", type: "call", description: "Mapped freight telemetry integration requirements.", related_id: c(4).id || "", related_name: cName(4) },
+      { title: "Conference lead qualification", type: "note", description: "Flagged strong interest in supply-chain risk alerts.", related_id: c(6).id || "", related_name: cName(6) },
+    ].map((item, idx) => ({
+      ...createTimestampedRecord(item),
+      created_date: new Date(Date.now() - (idx + 1) * 3600 * 1000 * 6).toISOString(),
+    }));
+    const existing = readRecords("Activity");
+    writeRecords("Activity", force ? [...newActivities, ...existing] : newActivities);
+    counts.activities = newActivities.length;
+  }
+
+  counts.total =
+    counts.warehouses +
+    counts.suppliers +
+    counts.contacts +
+    counts.deals +
+    counts.onboardingClients +
+    counts.riskAssessments +
+    counts.products +
+    counts.sales +
+    counts.quotes +
+    counts.salesOrders +
+    counts.payments +
+    counts.purchaseOrders +
+    counts.expenses +
+    counts.activities;
+
+  return counts;
+};
+
 export const crmClient = {
   permissions: {
     can(permission) {
@@ -1261,7 +1860,7 @@ export const crmClient = {
         setCurrentUserId(null);
         throw new Error("auth_required");
       }
-      return clone(user);
+      return sanitizeUser(user);
     },
     async login(email, password) {
       await ensureOwnerUser();
@@ -1281,7 +1880,7 @@ export const crmClient = {
         entityLabel: user.full_name,
         details: "User signed in to the workspace.",
       });
-      return clone(user);
+      return sanitizeUser(user);
     },
     async logout() {
       // Record the audit entry before clearing the user id, so the actor is still resolved.
@@ -1312,7 +1911,18 @@ export const crmClient = {
   },
   users: {
     async list(sortBy, limit) {
-      return listEntityRecords("AppUser", sortBy || "full_name", limit);
+      return listEntityRecords("AppUser", sortBy || "full_name", limit).map(sanitizeUser);
+    },
+    async filter(criteria, sortBy, limit) {
+      const records = listEntityRecords("AppUser", sortBy || "full_name");
+      const filtered =
+        typeof criteria === "function"
+          ? records.filter(criteria)
+          : records.filter((user) =>
+              Object.entries(criteria || {}).every(([key, val]) => user[key] === val)
+            );
+      const limited = typeof limit === "number" ? filtered.slice(0, limit) : filtered;
+      return limited.map(sanitizeUser);
     },
     async create(data) {
       const users = readRecords("AppUser");
@@ -1320,13 +1930,20 @@ export const crmClient = {
       if (users.some((user) => user.email === email)) {
         throw new Error("A user with this email already exists");
       }
+      const rawPassword = typeof data.password === "string" ? data.password : "";
+      if (!rawPassword || rawPassword.length < 6) {
+        throw new Error("Password must be at least 6 characters long");
+      }
+      const payload = { ...data };
+      delete payload.password;
+      delete payload.password_hash;
       const record = createTimestampedRecord({
-        ...data,
+        ...payload,
         email,
-        role: data.role || "user",
-        ai_enabled: data.ai_enabled !== false,
-        status: data.status || "active",
-        password_hash: await hashPassword(data.password || "changeme123"),
+        role: payload.role || "user",
+        ai_enabled: payload.ai_enabled !== false,
+        status: payload.status || "active",
+        password_hash: await hashPassword(rawPassword),
       });
       users.push(record);
       writeRecords("AppUser", users);
@@ -1336,8 +1953,9 @@ export const crmClient = {
         message: `${record.full_name} can now access the workspace.`,
         type: "info",
         targetRole: "admin",
+        prefKey: "notifyNewUsers",
       });
-      return clone(record);
+      return sanitizeUser(record);
     },
     async update(id, data) {
       const users = readRecords("AppUser");
@@ -1347,15 +1965,20 @@ export const crmClient = {
       }
       const currentUser = users[index];
       const patch = { ...data };
+      const nextPassword = patch.password;
+      delete patch.password;
+      delete patch.password_hash;
       if (patch.email) {
         patch.email = String(patch.email).toLowerCase();
         if (users.some((user) => user.id !== id && user.email === patch.email)) {
           throw new Error("A user with this email already exists");
         }
       }
-      if (patch.password) {
-        patch.password_hash = await hashPassword(patch.password);
-        delete patch.password;
+      if (typeof nextPassword === "string" && nextPassword.length > 0) {
+        if (nextPassword.length < 6) {
+          throw new Error("Password must be at least 6 characters long");
+        }
+        patch.password_hash = await hashPassword(nextPassword);
       }
       const nextUser = updateTimestampedRecord(currentUser, patch);
       const nextUsers = users.map((user) => (user.id === id ? nextUser : user));
@@ -1365,7 +1988,7 @@ export const crmClient = {
       users[index] = nextUser;
       writeRecords("AppUser", users);
       recordAudit({ action: "update", entityType: "AppUser", entityId: id, entityLabel: users[index].full_name });
-      return clone(users[index]);
+      return sanitizeUser(users[index]);
     },
     async delete(id) {
       const currentUserId = getCurrentUserId();
@@ -1400,7 +2023,10 @@ export const crmClient = {
       if (index === -1) {
         throw new Error("Warehouse record not found");
       }
-      warehouses[index] = updateTimestampedRecord(warehouses[index], normalizeWarehouse(data));
+      warehouses[index] = updateTimestampedRecord(
+        warehouses[index],
+        normalizeWarehouse({ ...warehouses[index], ...data })
+      );
       writeRecords("Warehouse", warehouses);
       const products = readRecords("Product").map((product) =>
         product.warehouse_id === id
@@ -1433,12 +2059,14 @@ export const crmClient = {
     async create(data) {
       const products = readRecords("Product");
       const product = requireRecord(products, data.product_id, "Product");
+      const previousProduct = clone(product);
       const quantity = Number(data.quantity || 0);
       if (quantity === 0) {
         throw new Error("Adjustment quantity cannot be zero");
       }
-      adjustProductStock(products, product.id, quantity);
+      const updatedProduct = adjustProductStock(products, product.id, quantity);
       writeRecords("Product", products);
+      maybeNotifyLowStock(previousProduct, updatedProduct);
       const adjustment = createTimestampedRecord({
         ...data,
         quantity,
@@ -1495,23 +2123,34 @@ export const crmClient = {
           })
         );
         writeRecords("StockAdjustment", adjustments);
+        if (stockDelta < 0) {
+          maybeNotifyLowStock(previous, updated);
+        }
       }
-      writeRecords(
-        "Sale",
-        readRecords("Sale").map((sale) =>
-          sale.product_id === id
-            ? updateTimestampedRecord(sale, { product_name: updated.name, warehouse_id: updated.warehouse_id, warehouse_name: updated.warehouse_name })
-            : sale
-        )
-      );
-      writeRecords(
-        "PurchaseOrder",
-        readRecords("PurchaseOrder").map((order) =>
-          order.product_id === id
-            ? updateTimestampedRecord(order, { product_name: updated.name, warehouse_id: updated.warehouse_id, warehouse_name: updated.warehouse_name })
-            : order
-        )
-      );
+      if (previous.name !== updated.name) {
+        const sales = readRecords("Sale");
+        if (sales.some((sale) => sale.product_id === id)) {
+          writeRecords(
+            "Sale",
+            sales.map((sale) =>
+              sale.product_id === id
+                ? updateTimestampedRecord(sale, { product_name: updated.name })
+                : sale
+            )
+          );
+        }
+        const purchaseOrders = readRecords("PurchaseOrder");
+        if (purchaseOrders.some((order) => order.product_id === id)) {
+          writeRecords(
+            "PurchaseOrder",
+            purchaseOrders.map((order) =>
+              order.product_id === id
+                ? updateTimestampedRecord(order, { product_name: updated.name })
+                : order
+            )
+          );
+        }
+      }
       recordAudit({ action: "update", entityType: "Product", entityId: id, entityLabel: updated.name });
       return clone(updated);
     },
@@ -1537,10 +2176,12 @@ export const crmClient = {
     async create(data) {
       const products = readRecords("Product");
       const product = requireRecord(products, data.product_id, "Product");
+      const previousProduct = clone(product);
       const payload = createSalePayload(data, product);
       const sale = createTimestampedRecord(payload);
-      adjustProductStock(products, product.id, -sale.quantity);
+      const updatedProduct = adjustProductStock(products, product.id, -sale.quantity);
       writeRecords("Product", products);
+      maybeNotifyLowStock(previousProduct, updatedProduct);
       const sales = readRecords("Sale");
       sales.unshift(sale);
       writeRecords("Sale", sales);
@@ -1556,12 +2197,15 @@ export const crmClient = {
       }
       const previousSale = sales[saleIndex];
       // Work on a copy: every check runs against it, so a thrown error leaves the stored products untouched.
-      const products = clone(readRecords("Product"));
+      const originalProducts = readRecords("Product");
+      const products = clone(originalProducts);
       adjustProductStock(products, previousSale.product_id, previousSale.quantity);
       const nextProduct = requireRecord(products, data.product_id || previousSale.product_id, "Product");
+      const prevNextProduct = originalProducts.find((item) => item.id === nextProduct.id);
       const payload = createSalePayload({ ...previousSale, ...data, product_id: nextProduct.id }, nextProduct);
-      adjustProductStock(products, nextProduct.id, -payload.quantity);
+      const updatedNextProduct = adjustProductStock(products, nextProduct.id, -payload.quantity);
       writeRecords("Product", products);
+      maybeNotifyLowStock(prevNextProduct, updatedNextProduct);
       sales[saleIndex] = updateTimestampedRecord(previousSale, payload);
       writeRecords("Sale", sales);
       syncSalePayments(sales[saleIndex]);
@@ -1571,11 +2215,16 @@ export const crmClient = {
     async delete(id) {
       const sales = readRecords("Sale");
       const sale = requireRecord(sales, id, "Sale");
-      writeRecords("Sale", sales.filter((item) => item.id !== id));
-      const products = readRecords("Product");
-      adjustProductStock(products, sale.product_id, sale.quantity);
-      writeRecords("Product", products);
-      writeRecords("Payment", readRecords("Payment").filter((payment) => !(payment.reference_type === "sale" && payment.reference_id === id)));
+      // Stage deletion & stock restoration on cloned arrays before committing to storage.
+      const nextSales = sales.filter((item) => item.id !== id);
+      const nextProducts = clone(readRecords("Product"));
+      adjustProductStock(nextProducts, sale.product_id, sale.quantity);
+      const nextPayments = readRecords("Payment").filter(
+        (payment) => !(payment.reference_type === "sale" && payment.reference_id === id)
+      );
+      writeRecords("Product", nextProducts);
+      writeRecords("Sale", nextSales);
+      writeRecords("Payment", nextPayments);
       recordAudit({ action: "delete", entityType: "Sale", entityId: id, entityLabel: sale.product_name });
       return { success: true };
     },
@@ -1598,7 +2247,10 @@ export const crmClient = {
       if (index === -1) {
         throw new Error("Supplier record not found");
       }
-      suppliers[index] = updateTimestampedRecord(suppliers[index], normalizeSupplier(data));
+      suppliers[index] = updateTimestampedRecord(
+        suppliers[index],
+        normalizeSupplier({ ...suppliers[index], ...data })
+      );
       writeRecords("Supplier", suppliers);
       writeRecords(
         "PurchaseOrder",
@@ -1660,11 +2312,27 @@ export const crmClient = {
       const previousOrder = purchaseOrders[index];
       const suppliers = readRecords("Supplier");
       const products = readRecords("Product");
-      // Approval state is owned by approvals.decide, so a patch cannot change it.
+      // Approval state is owned by approvals.decide / threshold rules, so a patch cannot forge it.
       const supplier = requireRecord(suppliers, data.supplier_id || previousOrder.supplier_id, "Supplier");
       const product = requireRecord(products, data.product_id || previousOrder.product_id, "Product");
       const merged = { ...previousOrder, ...data, approval_status: previousOrder.approval_status };
       const payload = createPurchasePayload(merged, supplier, product);
+      const threshold = readBusinessProfile().purchaseApprovalThreshold;
+      const monetaryChanged =
+        roundMoney(payload.total_amount) !== roundMoney(previousOrder.total_amount) ||
+        data.items !== undefined;
+      const exceedsThreshold = roundMoney(payload.total_amount) > Number(threshold || 0);
+
+      let nextApprovalStatus = previousOrder.approval_status;
+      if (monetaryChanged) {
+        if (exceedsThreshold) {
+          nextApprovalStatus = "pending";
+        } else if (previousOrder.approval_status === "pending") {
+          nextApprovalStatus = "approved";
+        }
+      }
+      payload.approval_status = nextApprovalStatus;
+
       const wasApplied = purchaseStockApplied(previousOrder);
       const isApplied = payload.status === "received" && isApprovedStatus(payload.approval_status);
 
@@ -1679,6 +2347,21 @@ export const crmClient = {
       writeRecords("Product", nextProducts);
       purchaseOrders[index] = updateTimestampedRecord(previousOrder, { ...payload, stock_applied: isApplied });
       writeRecords("PurchaseOrder", purchaseOrders);
+
+      if (monetaryChanged) {
+        if (exceedsThreshold) {
+          syncPendingApprovalRequest({
+            entityType: "PurchaseOrder",
+            entityId: id,
+            title: `Purchase order for ${payload.product_name}`,
+            amount: payload.total_amount,
+            threshold,
+          });
+        } else if (previousOrder.approval_status === "pending") {
+          removeOrphanedApprovals("PurchaseOrder", id);
+        }
+      }
+
       recordAudit({ action: "update", entityType: "PurchaseOrder", entityId: id, entityLabel: purchaseOrders[index].product_name });
       return clone(purchaseOrders[index]);
     },
@@ -1687,10 +2370,13 @@ export const crmClient = {
       const purchaseOrder = requireRecord(purchaseOrders, id, "PurchaseOrder");
       if (purchaseStockApplied(purchaseOrder)) {
         const products = readRecords("Product");
-        adjustProductStock(products, purchaseOrder.product_id, -Number(purchaseOrder.quantity || 0));
+        const previousProduct = clone(products.find((item) => item.id === purchaseOrder.product_id));
+        const updatedProduct = adjustProductStock(products, purchaseOrder.product_id, -Number(purchaseOrder.quantity || 0));
         writeRecords("Product", products);
+        maybeNotifyLowStock(previousProduct, updatedProduct);
       }
       writeRecords("PurchaseOrder", purchaseOrders.filter((order) => order.id !== id));
+      removeOrphanedApprovals("PurchaseOrder", id);
       recordAudit({ action: "delete", entityType: "PurchaseOrder", entityId: id, entityLabel: purchaseOrder.product_name });
       return { success: true };
     },
@@ -1726,14 +2412,44 @@ export const crmClient = {
       if (index === -1) {
         throw new Error("Expense record not found");
       }
-      expenses[index] = updateTimestampedRecord(expenses[index], normalizeExpense(data));
+      const previous = expenses[index];
+      const payload = normalizeExpense({ ...previous, ...data, approval_status: previous.approval_status });
+      const threshold = readBusinessProfile().expenseApprovalThreshold;
+      const amountChanged = roundMoney(payload.amount) !== roundMoney(previous.amount);
+      const exceedsThreshold = roundMoney(payload.amount) > Number(threshold || 0);
+
+      if (amountChanged) {
+        if (exceedsThreshold) {
+          payload.approval_status = "pending";
+        } else if (previous.approval_status === "pending") {
+          payload.approval_status = "approved";
+        }
+      }
+
+      expenses[index] = updateTimestampedRecord(previous, payload);
       writeRecords("Expense", expenses);
+
+      if (amountChanged) {
+        if (exceedsThreshold) {
+          syncPendingApprovalRequest({
+            entityType: "Expense",
+            entityId: id,
+            title: expenses[index].title || "Expense entry",
+            amount: expenses[index].amount,
+            threshold,
+          });
+        } else if (previous.approval_status === "pending") {
+          removeOrphanedApprovals("Expense", id);
+        }
+      }
+
       recordAudit({ action: "update", entityType: "Expense", entityId: id, entityLabel: expenses[index].title });
       return clone(expenses[index]);
     },
     async delete(id) {
       const expense = requireRecord(readRecords("Expense"), id, "Expense");
       writeRecords("Expense", readRecords("Expense").filter((item) => item.id !== id));
+      removeOrphanedApprovals("Expense", id);
       recordAudit({ action: "delete", entityType: "Expense", entityId: id, entityLabel: expense.title });
       return { success: true };
     },
@@ -1769,14 +2485,48 @@ export const crmClient = {
       if (index === -1) {
         throw new Error("Quote record not found");
       }
-      quotes[index] = updateTimestampedRecord(quotes[index], normalizeQuote(withRecomputedTotals(quotes[index], data)));
+      const previous = quotes[index];
+      const payload = normalizeQuote(
+        withRecomputedTotals(previous, { ...data, approval_status: previous.approval_status })
+      );
+      const threshold = readBusinessProfile().quoteApprovalThreshold;
+      const totalChanged =
+        roundMoney(payload.total_amount) !== roundMoney(previous.total_amount) ||
+        data.items !== undefined;
+      const exceedsThreshold = roundMoney(payload.total_amount) > Number(threshold || 0);
+
+      if (totalChanged) {
+        if (exceedsThreshold) {
+          payload.approval_status = "pending";
+        } else if (previous.approval_status === "pending") {
+          payload.approval_status = "approved";
+        }
+      }
+
+      quotes[index] = updateTimestampedRecord(previous, payload);
       writeRecords("Quote", quotes);
+
+      if (totalChanged) {
+        if (exceedsThreshold) {
+          syncPendingApprovalRequest({
+            entityType: "Quote",
+            entityId: id,
+            title: quotes[index].title || quotes[index].customer_name || "Quote",
+            amount: quotes[index].total_amount,
+            threshold,
+          });
+        } else if (previous.approval_status === "pending") {
+          removeOrphanedApprovals("Quote", id);
+        }
+      }
+
       recordAudit({ action: "update", entityType: "Quote", entityId: id, entityLabel: quotes[index].document_number });
       return clone(quotes[index]);
     },
     async delete(id) {
       const quote = requireRecord(readRecords("Quote"), id, "Quote");
       writeRecords("Quote", readRecords("Quote").filter((item) => item.id !== id));
+      removeOrphanedApprovals("Quote", id);
       recordAudit({ action: "delete", entityType: "Quote", entityId: id, entityLabel: quote.document_number });
       return { success: true };
     },
@@ -1821,6 +2571,7 @@ export const crmClient = {
         title: "Quote converted",
         message: `${quote.document_number} was converted to ${order.document_number}.`,
         type: "success",
+        prefKey: "notifyConversions",
       });
       return clone(order);
     },
@@ -1922,6 +2673,9 @@ export const crmClient = {
       if (index === -1) {
         throw new Error("Approval request not found");
       }
+      if (requests[index].status !== "pending") {
+        throw new Error("Approval request has already been decided.");
+      }
       const actor = getCurrentUser();
       const request = updateTimestampedRecord(requests[index], {
         status: decision,
@@ -1969,6 +2723,7 @@ export const crmClient = {
         title: decision === "approved" ? "Request approved" : "Request rejected",
         message: `${request.title} was ${decision}.`,
         type: decision === "approved" ? "success" : "error",
+        prefKey: "notifyApprovals",
       });
       return clone(requests[index]);
     },
@@ -1996,6 +2751,25 @@ export const crmClient = {
       notifications[index] = updateTimestampedRecord(notifications[index], { read: true });
       writeRecords("Notification", notifications);
       return clone(notifications[index]);
+    },
+    async markAllRead() {
+      const user = getCurrentUser();
+      const notifications = readRecords("Notification");
+      let updatedCount = 0;
+      const next = notifications.map((notification) => {
+        const visible = notification.target_user_id
+          ? notification.target_user_id === user?.id
+          : !notification.target_role || notification.target_role === "all" || notification.target_role === user?.role;
+        if (visible && !notification.read) {
+          updatedCount += 1;
+          return updateTimestampedRecord(notification, { read: true });
+        }
+        return notification;
+      });
+      if (updatedCount > 0) {
+        writeRecords("Notification", next);
+      }
+      return { success: true, updated: updatedCount };
     },
   },
   audit: {
@@ -2039,19 +2813,20 @@ export const crmClient = {
     },
   },
   backups: {
-    async exportAll() {
+    async exportAll(options = {}) {
       const payload = Object.fromEntries(ENTITY_NAMES.map((entityName) => [entityName, readRecords(entityName)]));
       if (corruptEntities.size > 0) {
         // An export would contain empty lists for these entities and could later overwrite real data on import.
         throw new Error(`Cannot export: stored data for ${[...corruptEntities].join(", ")} could not be decoded.`);
       }
-      // Profile secrets that are never needed to restore a workspace are left out of the backup:
-      // the app lock and AI chat password hashes, and any leftover plaintext passwords.
-      // AI API keys are still exported (existing behaviour, so a restored profile keeps working),
-      // so treat backup files as secrets. AppUser records keep their password hashes so imported
-      // accounts can still sign in.
+      // Profile secrets that are never needed to restore a workspace are always omitted:
+      // the local encryptionKey, app lock and AI chat password hashes, and leftover plaintext passwords.
+      // Third-party AI API keys are also omitted unless options.includeApiKeys === true.
+      // AppUser records keep their password hashes so imported accounts can still sign in.
       const exportableProfile = readBusinessProfile();
       [
+        "encryptionKey",
+        "workspaceEncryptionKey",
         "appPasswordHash",
         "aiGeneralPasswordHash",
         "appPassword",
@@ -2061,8 +2836,19 @@ export const crmClient = {
       ].forEach((key) => {
         delete exportableProfile[key];
       });
+      if (options?.includeApiKeys !== true) {
+        ["openaiApiKey", "anthropicApiKey", "geminiApiKey"].forEach((key) => {
+          delete exportableProfile[key];
+        });
+      }
+      const docCounters = {
+        Quote: readDocCounter("Quote"),
+        SalesOrder: readDocCounter("SalesOrder"),
+        Payment: readDocCounter("Payment"),
+      };
       return {
         profile: exportableProfile,
+        doc_counters: docCounters,
         exported_at: nowIso(),
         version: 1,
         payload,
@@ -2100,8 +2886,8 @@ export const crmClient = {
       });
       window.sessionStorage.removeItem(CURRENT_USER_KEY);
       window.sessionStorage.removeItem(SESSION_UNLOCK_KEY);
-      corruptEntities.clear();
-      verifiedRaw.clear();
+      window.sessionStorage.removeItem(AI_GENERAL_UNLOCK_KEY);
+      invalidateAllCaches();
       return { success: true };
     },
     async importAll(snapshot) {
@@ -2112,6 +2898,65 @@ export const crmClient = {
       ENTITY_NAMES.forEach((entityName) => {
         writeRecords(entityName, records[entityName], { overwriteCorrupt: true });
       });
+
+      // Safely restore profile fields without overwriting local encryption keys or password hashes.
+      const currentProfile = readBusinessProfile();
+      let restoredProfile = currentProfile;
+      if (isPlainObject(snapshot.profile)) {
+        const incoming = { ...snapshot.profile };
+        [
+          "encryptionKey",
+          "workspaceEncryptionKey",
+          "appPasswordHash",
+          "aiGeneralPasswordHash",
+          "appPassword",
+          "aiGeneralPassword",
+          "adminPassword",
+          "ownerPassword",
+        ].forEach((key) => {
+          delete incoming[key];
+        });
+        restoredProfile = {
+          ...currentProfile,
+          ...incoming,
+          encryptionKey: currentProfile.encryptionKey,
+          enableLocalEncryption: currentProfile.enableLocalEncryption,
+          appPasswordHash: currentProfile.appPasswordHash,
+          aiGeneralPasswordHash: currentProfile.aiGeneralPasswordHash,
+          openaiApiKey: incoming.openaiApiKey !== undefined ? incoming.openaiApiKey : currentProfile.openaiApiKey,
+          anthropicApiKey: incoming.anthropicApiKey !== undefined ? incoming.anthropicApiKey : currentProfile.anthropicApiKey,
+          geminiApiKey: incoming.geminiApiKey !== undefined ? incoming.geminiApiKey : currentProfile.geminiApiKey,
+        };
+        writeBusinessProfile(restoredProfile);
+      }
+
+      // Restore/advance doc counters so new documents never collide with imported numbers.
+      if (isBrowser) {
+        const counterSpecs = [
+          { entityName: "Quote", prefix: restoredProfile.quotePrefix || "QT" },
+          { entityName: "SalesOrder", prefix: restoredProfile.orderPrefix || "SO" },
+          { entityName: "Payment", prefix: restoredProfile.paymentPrefix || "PAY" },
+        ];
+        counterSpecs.forEach(({ entityName, prefix }) => {
+          const snapshotCounter = Number(snapshot.doc_counters?.[entityName] || 0);
+          const validSnapshotCounter =
+            Number.isSafeInteger(snapshotCounter) && snapshotCounter > 0 ? snapshotCounter : 0;
+          const prefixPattern = new RegExp(`^${escapeRegExp(prefix)}-(\\d+)$`);
+          const genericPattern = /^[A-Za-z0-9]+-(\d+)$/;
+          const maxDocNumber = records[entityName].reduce((max, record) => {
+            const docNum = String(record.document_number || "");
+            const match = prefixPattern.exec(docNum) || genericPattern.exec(docNum);
+            const value = match ? Number(match[1]) : 0;
+            return Number.isSafeInteger(value) && value > max ? value : max;
+          }, 0);
+          const nextCounter = Math.max(readDocCounter(entityName), validSnapshotCounter, maxDocNumber);
+          if (nextCounter > 0) {
+            window.localStorage.setItem(docCounterKey(entityName), String(nextCounter));
+          }
+        });
+      }
+
+      decodedCache.clear();
       recordAudit({
         action: "import",
         entityType: "Backup",
@@ -2143,6 +2988,7 @@ export const crmClient = {
         "Notification",
         "Task",
       ].forEach((entityName) => writeRecords(entityName, [], { overwriteCorrupt: true }));
+      decodedCache.clear();
       ensureDefaultWarehouse();
       await ensureOwnerUser();
       recordAudit({
@@ -2155,6 +3001,10 @@ export const crmClient = {
       return { success: true };
     },
   },
+  workspace: {
+    seedDemoData: (options) => seedDemoDataInternal(options),
+  },
+  seedDemoData: (options) => seedDemoDataInternal(options),
   files: {
     async upload(file) {
       const fileUrl = await fileToDataUrl(file);

@@ -1,8 +1,24 @@
 import React from 'react';
 import { Link, useLocation } from 'react-router-dom';
 import {
-  LayoutDashboard, Users, TrendingUp, ShieldAlert, FileBarChart,
-  UserPlus, ChevronLeft, ChevronRight, LogOut, Boxes, Settings, Lock, Truck, Landmark, BriefcaseBusiness, ShieldCheck, DatabaseZap, X
+  Boxes,
+  BriefcaseBusiness,
+  ChevronLeft,
+  ChevronRight,
+  DatabaseZap,
+  FileBarChart,
+  Landmark,
+  LayoutDashboard,
+  Lock,
+  LogOut,
+  Settings,
+  ShieldAlert,
+  ShieldCheck,
+  TrendingUp,
+  Truck,
+  UserPlus,
+  Users,
+  X,
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { useBusiness } from '@/lib/BusinessContext';
@@ -11,163 +27,334 @@ import { useAuth } from '@/lib/AuthContext';
 import AppLogo from '@/components/shared/AppLogo';
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
 
-const navItems = [
-  { icon: LayoutDashboard, label: 'Dashboard', path: '/', permission: 'dashboard.view' },
-  { icon: Users, label: 'Contacts', path: '/contacts', permission: 'contacts.view' },
-  { icon: TrendingUp, label: 'Deals', path: '/deals', permission: 'deals.view' },
-  { icon: ShieldAlert, label: 'Risk Management', path: '/risk', permission: 'reports.view' },
-  { icon: FileBarChart, label: 'Reports', path: '/reports', permission: 'reports.view' },
-  { icon: UserPlus, label: 'Onboarding', path: '/onboarding', permission: 'onboarding.view' },
-  { icon: BriefcaseBusiness, label: 'Sales Ops', path: '/sales', permission: 'saleshub.view' },
-  { icon: Boxes, label: 'Inventory', path: '/inventory', permission: 'inventory.view' },
-  { icon: Truck, label: 'Procurement', path: '/procurement', permission: 'procurement.view' },
-  { icon: Landmark, label: 'Accounting', path: '/accounting', permission: 'accounting.view' },
-  { icon: ShieldCheck, label: 'Workspace', path: '/workspace', permission: 'workspace.view' },
-  { icon: DatabaseZap, label: 'Data Center', path: '/data-center', permission: 'workspace.view' },
-  { icon: Settings, label: 'Settings', path: '/settings', permission: 'settings.view' },
+const navGroups = [
+  {
+    label: 'Overview',
+    items: [
+      { icon: LayoutDashboard, label: 'Dashboard', path: '/', permission: 'dashboard.view' },
+      { icon: FileBarChart, label: 'Reports', path: '/reports', permission: 'reports.view' },
+    ],
+  },
+  {
+    label: 'CRM',
+    items: [
+      { icon: Users, label: 'Contacts', path: '/contacts', permission: 'contacts.view' },
+      { icon: TrendingUp, label: 'Deals', path: '/deals', permission: 'deals.view' },
+      { icon: UserPlus, label: 'Onboarding', path: '/onboarding', permission: 'onboarding.view' },
+      { icon: ShieldAlert, label: 'Risk Management', path: '/risk', permission: 'reports.view' },
+    ],
+  },
+  {
+    label: 'Operations',
+    items: [
+      { icon: BriefcaseBusiness, label: 'Sales Ops', path: '/sales', permission: 'saleshub.view' },
+      { icon: Boxes, label: 'Inventory', path: '/inventory', permission: 'inventory.view' },
+      { icon: Truck, label: 'Procurement', path: '/procurement', permission: 'procurement.view' },
+      { icon: Landmark, label: 'Accounting', path: '/accounting', permission: 'accounting.view' },
+    ],
+  },
+  {
+    label: 'System',
+    items: [
+      { icon: ShieldCheck, label: 'Workspace', path: '/workspace', permission: 'workspace.view' },
+      { icon: DatabaseZap, label: 'Data Center', path: '/data-center', permission: 'workspace.view' },
+      { icon: Settings, label: 'Settings', path: '/settings', permission: 'settings.view' },
+    ],
+  },
 ];
 
-const footerButtonClass = 'flex items-center gap-3 px-3 py-2.5 rounded-2xl text-sm font-medium text-sidebar-foreground hover:bg-white/8 hover:text-white transition-all w-full';
+function getInitials(user) {
+  const source = user?.full_name || [user?.first_name, user?.last_name].filter(Boolean).join(' ') || user?.email || 'U';
+  return source
+    .split(/[\s@._-]+/)
+    .filter(Boolean)
+    .slice(0, 2)
+    .map((part) => part[0]?.toUpperCase() || '')
+    .join('');
+}
+
+const footerButtonClass =
+  'flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-xs font-medium text-sidebar-foreground transition-colors hover:bg-sidebar-accent hover:text-sidebar-accent-foreground focus:outline-none focus-visible:ring-2 focus-visible:ring-sidebar-ring';
 
 /**
  * Sidebar renders in two variants:
  * - "desktop" (default): fixed rail, shown from the lg breakpoint up. Collapsible.
  * - "drawer": full-height navigation panel used inside the mobile slide-in drawer.
  */
-export default function Sidebar({ collapsed = false, setCollapsed, variant = 'desktop', onNavigate, onClose }) {
+export default function Sidebar({
+  collapsed = false,
+  setCollapsed,
+  variant = 'desktop',
+  onNavigate,
+  onClose,
+  badges = {},
+}) {
   const location = useLocation();
   const { profile, requiresPassword, lockApp } = useBusiness();
-  const { can, logout } = useAuth();
+  const { can, logout, user } = useAuth();
 
   const isDrawer = variant === 'drawer';
   const isCollapsed = collapsed && !isDrawer;
-  const visibleNavItems = navItems.filter((item) => !item.permission || can(item.permission));
   const companyName = profile.companyName || 'RiskFlow CRM';
+  const displayName = user?.full_name || user?.first_name || user?.email || 'Workspace User';
+  const userRole = user?.role ? String(user.role).toUpperCase() : 'MEMBER';
+
+  const visibleGroups = navGroups
+    .map((group) => ({
+      ...group,
+      items: group.items.filter((item) => !item.permission || can(item.permission)),
+    }))
+    .filter((group) => group.items.length > 0);
 
   return (
-    <TooltipProvider delayDuration={150}>
+    <TooltipProvider delayDuration={120}>
       <aside
         aria-label="Application sidebar"
         className={cn(
-          'flex flex-col border-r border-sidebar-border/80 bg-[linear-gradient(180deg,#081a3c_0%,#0d234c_52%,#132a58_100%)] text-sidebar-foreground shadow-[18px_0_60px_-42px_rgba(8,23,58,0.75)]',
+          'print-hidden flex flex-col border-r border-sidebar-border bg-sidebar text-sidebar-foreground',
           isDrawer
             ? 'h-full w-[280px] max-w-[85vw]'
-            : cn('fixed left-0 top-0 z-40 hidden h-screen lg:flex transition-all duration-300 motion-reduce:transition-none', collapsed ? 'w-[68px]' : 'w-[240px]')
+            : cn(
+                'fixed left-0 top-0 z-40 hidden h-screen transition-[width] duration-200 ease-out motion-reduce:transition-none lg:flex',
+                collapsed ? 'w-[72px]' : 'w-64'
+              )
         )}
       >
-        {/* Logo */}
-        <div className="h-16 flex items-center gap-2 px-4 border-b border-white/8">
+        {/* Brand Header */}
+        <div
+          className={cn(
+            'flex h-14 flex-shrink-0 items-center border-b border-sidebar-border px-3.5',
+            isCollapsed ? 'justify-center' : 'justify-between gap-2.5'
+          )}
+        >
           {isCollapsed ? (
-            <AppLogo src={profile.logoDataUrl} alt={companyName} className="mx-auto h-9 w-9 rounded-lg" />
+            <Link
+              to="/"
+              aria-label={companyName}
+              className="rounded-lg focus:outline-none focus-visible:ring-2 focus-visible:ring-sidebar-ring"
+            >
+              <AppLogo src={profile.logoDataUrl} alt={companyName} className="h-8 w-8 rounded-lg ring-white/10" />
+            </Link>
           ) : (
             <>
-              <div className="flex min-w-0 flex-1 items-center gap-2">
-                <AppLogo src={profile.logoDataUrl} alt={companyName} className="h-9 w-9 flex-shrink-0 rounded-lg" />
+              <Link
+                to="/"
+                onClick={() => onNavigate?.()}
+                className="flex min-w-0 flex-1 items-center gap-2.5 rounded-lg focus:outline-none focus-visible:ring-2 focus-visible:ring-sidebar-ring"
+              >
+                <AppLogo
+                  src={profile.logoDataUrl}
+                  alt={companyName}
+                  className="h-8 w-8 flex-shrink-0 rounded-lg ring-white/10"
+                />
                 <div className="min-w-0">
-                  <span className="font-inter font-bold text-base text-sidebar-accent-foreground tracking-tight block truncate">
+                  <span className="block truncate text-sm font-semibold tracking-tight text-sidebar-accent-foreground">
                     {profile.companyName || 'RiskFlow'}
                   </span>
-                  <span className="text-[10px] uppercase tracking-[0.18em] text-sidebar-foreground/70">Workspace</span>
+                  <span className="block text-[10px] font-medium uppercase tracking-[0.14em] text-sidebar-foreground/60">
+                    Enterprise CRM
+                  </span>
                 </div>
-              </div>
+              </Link>
               {isDrawer && (
                 <button
                   type="button"
                   onClick={onClose}
                   aria-label="Close navigation"
                   autoFocus
-                  className="flex h-9 w-9 flex-shrink-0 items-center justify-center rounded-xl text-sidebar-foreground hover:bg-white/8 hover:text-white focus:outline-none focus-visible:ring-2 focus-visible:ring-white/60"
+                  className="flex h-8 w-8 flex-shrink-0 items-center justify-center rounded-lg text-sidebar-foreground hover:bg-sidebar-accent hover:text-sidebar-accent-foreground focus:outline-none focus-visible:ring-2 focus-visible:ring-sidebar-ring"
                 >
-                  <X className="h-5 w-5" />
+                  <X className="h-4 w-4" aria-hidden="true" />
                 </button>
               )}
             </>
           )}
         </div>
 
-        {/* Nav Items */}
-        <nav aria-label="Main navigation" className="flex-1 py-4 px-2 space-y-1.5 overflow-y-auto">
-          {visibleNavItems.map((item) => {
-            const isActive = location.pathname === item.path ||
-              (item.path !== '/' && location.pathname.startsWith(item.path));
-            const link = (
-              <Link
-                to={item.path}
-                aria-label={isCollapsed ? item.label : undefined}
-                aria-current={isActive ? 'page' : undefined}
-                onClick={() => onNavigate?.()}
-                className={cn(
-                  'group flex items-center gap-3 px-3 py-2.5 rounded-2xl text-sm font-medium transition-all duration-200 focus:outline-none focus-visible:ring-2 focus-visible:ring-white/60',
-                  isActive
-                    ? 'bg-[linear-gradient(135deg,rgba(59,130,246,0.95),rgba(99,102,241,0.88))] text-white shadow-[0_18px_45px_-24px_rgba(59,130,246,0.65)]'
-                    : 'text-sidebar-foreground hover:bg-white/8 hover:text-white'
-                )}
-              >
-                <item.icon className={cn('w-[18px] h-[18px] flex-shrink-0 transition-transform duration-200 motion-reduce:transition-none', isActive ? 'scale-105' : 'group-hover:scale-105')} aria-hidden="true" />
-                {!isCollapsed && <span className="font-inter truncate">{item.label}</span>}
-              </Link>
-            );
+        {/* Grouped Navigation */}
+        <nav aria-label="Main navigation" className="flex-1 overflow-y-auto px-2.5 py-3 space-y-5">
+          {visibleGroups.map((group) => (
+            <div key={group.label} className="space-y-1">
+              {!isCollapsed ? (
+                <p className="px-2.5 pb-1 text-[10px] font-semibold uppercase tracking-[0.14em] text-sidebar-foreground/50">
+                  {group.label}
+                </p>
+              ) : (
+                <div className="mx-auto mb-1.5 h-px w-6 bg-sidebar-border" aria-hidden="true" />
+              )}
+              {group.items.map((item) => {
+                const isActive =
+                  location.pathname === item.path ||
+                  (item.path !== '/' && location.pathname.startsWith(item.path));
+                const badgeCount = Number(badges[item.path] || 0);
+                const hasBadge = badgeCount > 0;
 
-            if (!isCollapsed) {
-              return <React.Fragment key={item.path}>{link}</React.Fragment>;
-            }
+                const link = (
+                  <Link
+                    to={item.path}
+                    aria-label={
+                      isCollapsed
+                        ? `${item.label}${hasBadge ? ` (${badgeCount} pending)` : ''}`
+                        : undefined
+                    }
+                    aria-current={isActive ? 'page' : undefined}
+                    onClick={() => onNavigate?.()}
+                    className={cn(
+                      'group relative flex items-center rounded-lg text-[13px] font-medium transition-colors duration-150 focus:outline-none focus-visible:ring-2 focus-visible:ring-sidebar-ring',
+                      isCollapsed ? 'mx-auto h-10 w-10 justify-center' : 'gap-2.5 px-2.5 py-2',
+                      isActive
+                        ? 'bg-sidebar-primary text-sidebar-primary-foreground shadow-sm'
+                        : 'text-sidebar-foreground hover:bg-sidebar-accent hover:text-sidebar-accent-foreground'
+                    )}
+                  >
+                    <item.icon
+                      className={cn(
+                        'h-[17px] w-[17px] flex-shrink-0',
+                        isActive ? 'text-sidebar-primary-foreground' : 'text-sidebar-foreground/80 group-hover:text-sidebar-accent-foreground'
+                      )}
+                      aria-hidden="true"
+                    />
+                    {!isCollapsed && (
+                      <>
+                        <span className="min-w-0 flex-1 truncate">{item.label}</span>
+                        {hasBadge && (
+                          <span
+                            className={cn(
+                              'ml-auto inline-flex h-5 min-w-5 items-center justify-center rounded-full px-1.5 text-[10px] font-semibold tabular-nums',
+                              isActive
+                                ? 'bg-white/20 text-white'
+                                : item.path === '/inventory'
+                                  ? 'bg-amber-500/20 text-amber-300'
+                                  : 'bg-primary/25 text-blue-200'
+                            )}
+                          >
+                            {badgeCount > 99 ? '99+' : badgeCount}
+                          </span>
+                        )}
+                      </>
+                    )}
+                    {isCollapsed && hasBadge && (
+                      <span
+                        className={cn(
+                          'absolute right-1.5 top-1.5 h-2 w-2 rounded-full ring-2 ring-sidebar',
+                          item.path === '/inventory' ? 'bg-amber-400' : 'bg-blue-400'
+                        )}
+                        aria-hidden="true"
+                      />
+                    )}
+                  </Link>
+                );
 
-            return (
-              <Tooltip key={item.path}>
-                <TooltipTrigger asChild>{link}</TooltipTrigger>
-                <TooltipContent side="right">{item.label}</TooltipContent>
-              </Tooltip>
-            );
-          })}
+                if (!isCollapsed) {
+                  return <React.Fragment key={item.path}>{link}</React.Fragment>;
+                }
+
+                return (
+                  <Tooltip key={item.path}>
+                    <TooltipTrigger asChild>{link}</TooltipTrigger>
+                    <TooltipContent side="right" className="flex items-center gap-2">
+                      <span>{item.label}</span>
+                      {hasBadge && (
+                        <span className="rounded-full bg-primary-foreground/20 px-1.5 py-0.5 text-[10px] font-semibold tabular-nums">
+                          {badgeCount}
+                        </span>
+                      )}
+                    </TooltipContent>
+                  </Tooltip>
+                );
+              })}
+            </div>
+          ))}
         </nav>
 
         {/* Footer */}
-        <div className="p-2 border-t border-sidebar-border space-y-1">
-          {isCollapsed ? (
-            <div className="flex justify-center pb-1">
-              <CurrencySelector compact iconOnly />
-            </div>
-          ) : (
-            <div className="px-1 pb-1">
+        <div className="flex-shrink-0 border-t border-sidebar-border p-2.5 space-y-2">
+          {/* Drawer Currency Selector (on mobile, topbar hides currency) */}
+          {isDrawer && (
+            <div className="pb-1">
               <CurrencySelector compact />
             </div>
           )}
 
-          {!isDrawer && (
-            <button
-              type="button"
-              onClick={() => setCollapsed?.(!collapsed)}
-              aria-label={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
-              aria-expanded={!collapsed}
-              title={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
-              className={footerButtonClass}
-            >
-              {collapsed ? <ChevronRight className="w-[18px] h-[18px]" aria-hidden="true" /> : <ChevronLeft className="w-[18px] h-[18px]" aria-hidden="true" />}
-              {!collapsed && <span className="font-inter">Collapse</span>}
-            </button>
+          {/* Compact User Status */}
+          {!isCollapsed && (
+            <div className="flex items-center gap-2.5 rounded-lg border border-sidebar-border bg-sidebar-accent/50 px-2.5 py-2">
+              <div className="flex h-7 w-7 flex-shrink-0 items-center justify-center rounded-md bg-sidebar-primary/20 text-[11px] font-semibold text-sidebar-accent-foreground">
+                {getInitials(user)}
+              </div>
+              <div className="min-w-0 flex-1">
+                <p className="truncate text-xs font-medium text-sidebar-accent-foreground">{displayName}</p>
+                <p className="truncate text-[10px] font-medium tracking-wide text-sidebar-foreground/65">
+                  {userRole} · Local workspace
+                </p>
+              </div>
+            </div>
           )}
-          <button
-            type="button"
-            onClick={logout}
-            aria-label="Log out"
-            title={isCollapsed ? 'Log out' : undefined}
-            className={footerButtonClass}
-          >
-            <LogOut className="w-[18px] h-[18px]" aria-hidden="true" />
-            {!isCollapsed && <span className="font-inter">Logout</span>}
-          </button>
-          {requiresPassword && (
-            <button
-              type="button"
-              onClick={lockApp}
-              aria-label="Lock app"
-              title={isCollapsed ? 'Lock app' : undefined}
-              className={footerButtonClass}
-            >
-              <Lock className="w-[18px] h-[18px]" aria-hidden="true" />
-              {!isCollapsed && <span className="font-inter">Lock App</span>}
-            </button>
-          )}
+
+          <div className={cn('flex', isCollapsed ? 'flex-col items-center gap-1' : 'items-center gap-1')}>
+            {!isDrawer && (
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <button
+                    type="button"
+                    onClick={() => setCollapsed?.(!collapsed)}
+                    aria-label={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+                    aria-expanded={!collapsed}
+                    className={cn(
+                      footerButtonClass,
+                      isCollapsed ? 'h-9 w-9 justify-center px-0' : 'flex-1'
+                    )}
+                  >
+                    {collapsed ? (
+                      <ChevronRight className="h-4 w-4 flex-shrink-0" aria-hidden="true" />
+                    ) : (
+                      <ChevronLeft className="h-4 w-4 flex-shrink-0" aria-hidden="true" />
+                    )}
+                    {!collapsed && <span>Collapse</span>}
+                  </button>
+                </TooltipTrigger>
+                {isCollapsed && <TooltipContent side="right">Expand sidebar</TooltipContent>}
+              </Tooltip>
+            )}
+
+            {requiresPassword && (
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <button
+                    type="button"
+                    onClick={lockApp}
+                    aria-label="Lock workspace"
+                    className={cn(
+                      'flex h-8 w-8 flex-shrink-0 items-center justify-center rounded-lg text-sidebar-foreground transition-colors hover:bg-sidebar-accent hover:text-sidebar-accent-foreground focus:outline-none focus-visible:ring-2 focus-visible:ring-sidebar-ring',
+                      isDrawer && 'w-auto gap-2 px-2.5 text-xs font-medium'
+                    )}
+                  >
+                    <Lock className="h-4 w-4" aria-hidden="true" />
+                    {isDrawer && <span>Lock</span>}
+                  </button>
+                </TooltipTrigger>
+                {!isDrawer && <TooltipContent side="right">Lock workspace</TooltipContent>}
+              </Tooltip>
+            )}
+
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <button
+                  type="button"
+                  onClick={logout}
+                  aria-label="Sign out"
+                  className={cn(
+                    'flex h-8 w-8 flex-shrink-0 items-center justify-center rounded-lg text-sidebar-foreground transition-colors hover:bg-sidebar-accent hover:text-rose-300 focus:outline-none focus-visible:ring-2 focus-visible:ring-sidebar-ring',
+                    isDrawer && 'flex-1 gap-2 px-2.5 text-xs font-medium'
+                  )}
+                >
+                  <LogOut className="h-4 w-4" aria-hidden="true" />
+                  {isDrawer && <span>Sign out</span>}
+                </button>
+              </TooltipTrigger>
+              {!isDrawer && <TooltipContent side="right">Sign out</TooltipContent>}
+            </Tooltip>
+          </div>
         </div>
       </aside>
     </TooltipProvider>

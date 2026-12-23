@@ -222,8 +222,10 @@ describe('approvals', () => {
     await crmClient.approvals.decide(request.id, 'approved', 'ok');
     expect(await stockOf(product.id)).toBe(1010);
 
-    // A repeated approval must not add the quantity a second time.
-    await crmClient.approvals.decide(request.id, 'approved', 'again');
+    // A repeated approval must be rejected and must not add the quantity a second time.
+    await expect(crmClient.approvals.decide(request.id, 'approved', 'again')).rejects.toThrow(
+      'Approval request has already been decided.'
+    );
     expect(await stockOf(product.id)).toBe(1010);
 
     const stored = (await crmClient.purchases.list()).find((item) => item.id === order.id);
@@ -266,7 +268,7 @@ describe('approvals', () => {
     expect(await stockOf(product.id)).toBe(1010);
   });
 
-  it('reverses applied stock when an approved, received purchase order is later rejected', async () => {
+  it('refuses to re-decide an approved request and keeps stock unchanged', async () => {
     const supplier = await crmClient.suppliers.create({ name: 'Acme Supply' });
     const product = await makeProduct({ stock_quantity: 10 });
     const order = await crmClient.purchases.create({
@@ -277,10 +279,15 @@ describe('approvals', () => {
       status: 'received',
     });
     const request = (await crmClient.approvals.list()).find((item) => item.entity_id === order.id);
-    await crmClient.approvals.decide(request.id, 'approved', '');
+    await crmClient.approvals.decide(request.id, 'approved', 'first decision');
     expect(await stockOf(product.id)).toBe(1010);
-    await crmClient.approvals.decide(request.id, 'rejected', 'reconsidered');
-    expect(await stockOf(product.id)).toBe(10);
+    await expect(crmClient.approvals.decide(request.id, 'rejected', 'reconsidered')).rejects.toThrow(
+      'Approval request has already been decided.'
+    );
+    expect(await stockOf(product.id)).toBe(1010);
+    const storedRequest = (await crmClient.approvals.list()).find((item) => item.id === request.id);
+    expect(storedRequest.status).toBe('approved');
+    expect(storedRequest.decision_note).toBe('first decision');
   });
 
   it('rejects a decision other than approved or rejected', async () => {
@@ -692,12 +699,16 @@ describe('auth', () => {
     expect(user.full_name).toBe('Legacy Owner');
   });
 
-  it('stores the owner password as a PBKDF2 hash, not as plaintext', async () => {
+  it('stores the owner password as a PBKDF2 hash, not as plaintext, and sanitizes it from users.list', async () => {
     seedOwner();
     await crmClient.auth.login('owner@acme.test', 'Correct-Horse-1');
-    const [user] = await crmClient.users.list();
-    expect(user.password_hash.startsWith('pbkdf2$')).toBe(true);
-    expect(user.password_hash).not.toContain('Correct-Horse-1');
+    const [publicUser] = await crmClient.users.list();
+    expect(publicUser).not.toHaveProperty('password_hash');
+    expect(publicUser).not.toHaveProperty('password');
+
+    const [storedUser] = await crmClient.entities.AppUser.list();
+    expect(storedUser.password_hash.startsWith('pbkdf2$')).toBe(true);
+    expect(storedUser.password_hash).not.toContain('Correct-Horse-1');
   });
 
   it('scrubs the plaintext admin password from the stored profile after the owner user is created', async () => {
@@ -794,8 +805,361 @@ describe('backup export does not carry profile password hashes', () => {
     expect(serialized).not.toContain(aiGeneralPasswordHash);
     expect(serialized).not.toContain('leftover-admin-pass');
     expect(serialized).not.toContain('leftover-owner-pass');
-    // Existing behaviour: AI keys are still exported so a restored profile keeps working.
-    expect(snapshot.profile.openaiApiKey).toBe('sk-test-key');
+    // Encryption key and API keys are omitted by default.
+    expect(snapshot.profile).not.toHaveProperty('encryptionKey');
+    expect(snapshot.profile).not.toHaveProperty('openaiApiKey');
+    expect(snapshot.profile).not.toHaveProperty('anthropicApiKey');
+    expect(snapshot.profile).not.toHaveProperty('geminiApiKey');
+    expect(serialized).not.toContain('sk-test-key');
+    expect(serialized).not.toContain('unit-test-encryption-key');
     expect(snapshot.profile.companyName).toBe('Test Co');
+  });
+
+  it('includes API keys only when exportAll is called with includeApiKeys: true, while still excluding encryptionKey', async () => {
+    seedProfile({
+      openaiApiKey: 'sk-openai-1',
+      anthropicApiKey: 'sk-ant-1',
+      geminiApiKey: 'sk-gem-1',
+    });
+
+    const snapshot = await crmClient.backups.exportAll({ includeApiKeys: true });
+    expect(snapshot.profile).not.toHaveProperty('encryptionKey');
+    expect(snapshot.profile.openaiApiKey).toBe('sk-openai-1');
+    expect(snapshot.profile.anthropicApiKey).toBe('sk-ant-1');
+    expect(snapshot.profile.geminiApiKey).toBe('sk-gem-1');
+  });
+});
+
+describe('user password stripping and sanitization', () => {
+  it('rejects empty or short passwords in users.create (no changeme123 fallback)', async () => {
+    await expect(
+      crmClient.users.create({ full_name: 'No Pass', email: 'nopass@test.local', role: 'user', password: '' })
+    ).rejects.toThrow(/at least 6 characters/);
+    await expect(
+      crmClient.users.create({ full_name: 'Short', email: 'short@test.local', role: 'user', password: '123' })
+    ).rejects.toThrow(/at least 6 characters/);
+    await expect(
+      crmClient.users.create({ full_name: 'Missing', email: 'missing@test.local', role: 'user' })
+    ).rejects.toThrow(/at least 6 characters/);
+    expect(await crmClient.users.list()).toHaveLength(0);
+  });
+
+  it('strips password and forged password_hash in users.create and users.update (even when password === "")', async () => {
+    const created = await crmClient.users.create({
+      full_name: 'Bob',
+      email: 'bob@test.local',
+      role: 'admin',
+      password: 'strong-password-1',
+      password_hash: 'forged-hash',
+    });
+    expect(created).not.toHaveProperty('password');
+    expect(created).not.toHaveProperty('password_hash');
+
+    const [storedAfterCreate] = await crmClient.entities.AppUser.list();
+    expect(storedAfterCreate).not.toHaveProperty('password');
+    expect(storedAfterCreate.password_hash.startsWith('pbkdf2$')).toBe(true);
+    expect(storedAfterCreate.password_hash).not.toBe('forged-hash');
+
+    const updated = await crmClient.users.update(created.id, {
+      full_name: 'Robert',
+      password: '',
+      password_hash: 'another-forged-hash',
+    });
+    expect(updated).not.toHaveProperty('password');
+    expect(updated).not.toHaveProperty('password_hash');
+    expect(updated.full_name).toBe('Robert');
+
+    const [storedAfterUpdate] = await crmClient.entities.AppUser.list();
+    expect(storedAfterUpdate).not.toHaveProperty('password');
+    expect(storedAfterUpdate.password_hash).toBe(storedAfterCreate.password_hash);
+    await expect(crmClient.auth.login('bob@test.local', 'strong-password-1')).resolves.toMatchObject({ full_name: 'Robert' });
+  });
+
+  it('sanitizes users across auth.login, auth.me, users.list, and users.filter', async () => {
+    await crmClient.users.create({ full_name: 'Alice', email: 'alice@test.local', role: 'admin', password: 'alice-password-1' });
+    const loggedIn = await crmClient.auth.login('alice@test.local', 'alice-password-1');
+    const me = await crmClient.auth.me();
+    const listed = await crmClient.users.list();
+    const filtered = await crmClient.users.filter({ role: 'admin' });
+
+    [loggedIn, me, ...listed, ...filtered].forEach((u) => {
+      expect(u).not.toHaveProperty('password');
+      expect(u).not.toHaveProperty('password_hash');
+    });
+    expect(filtered).toHaveLength(1);
+    expect(filtered[0].email).toBe('alice@test.local');
+  });
+});
+
+describe('partial updates merge existing records', () => {
+  it('preserves existing fields on partial expenses.update', async () => {
+    const expense = await crmClient.expenses.create({
+      title: 'Cloud bill',
+      amount: 1200,
+      category: 'software',
+      expense_date: '2026-04-01',
+      payment_status: 'pending',
+    });
+    const updated = await crmClient.expenses.update(expense.id, { title: 'Cloud bill (AWS)' });
+    expect(updated.title).toBe('Cloud bill (AWS)');
+    expect(updated.amount).toBe(1200);
+    expect(updated.category).toBe('software');
+    expect(updated.expense_date).toBe('2026-04-01');
+    expect(updated.payment_status).toBe('pending');
+  });
+
+  it('preserves existing fields on partial warehouses.update', async () => {
+    const wh = await crmClient.warehouses.create({ name: 'West', code: 'WST', location: 'LA', status: 'inactive' });
+    const updated = await crmClient.warehouses.update(wh.id, { location: 'Seattle' });
+    expect(updated.name).toBe('West');
+    expect(updated.code).toBe('WST');
+    expect(updated.location).toBe('Seattle');
+    expect(updated.status).toBe('inactive');
+  });
+
+  it('preserves existing fields on partial suppliers.update', async () => {
+    const supplier = await crmClient.suppliers.create({
+      name: 'Acme',
+      payment_terms: 'Net 60',
+      status: 'inactive',
+    });
+    const updated = await crmClient.suppliers.update(supplier.id, { name: 'Acme Corp' });
+    expect(updated.name).toBe('Acme Corp');
+    expect(updated.payment_terms).toBe('Net 60');
+    expect(updated.status).toBe('inactive');
+  });
+});
+
+describe('approval threshold re-evaluation and orphan cleanup', () => {
+  it('resets an approved received PO to pending and reverses stock when edited above threshold', async () => {
+    const supplier = await crmClient.suppliers.create({ name: 'Supply Co' });
+    const product = await makeProduct({ stock_quantity: 10 });
+    const po = await crmClient.purchases.create({
+      supplier_id: supplier.id,
+      product_id: product.id,
+      quantity: 10,
+      unit_cost: 100, // 1000 <= 15000
+      status: 'received',
+    });
+    expect(po.approval_status).toBe('approved');
+    expect(po.stock_applied).toBe(true);
+    expect(await stockOf(product.id)).toBe(20);
+
+    const updated = await crmClient.purchases.update(po.id, { quantity: 200 }); // 20000 > 15000
+    expect(updated.approval_status).toBe('pending');
+    expect(updated.stock_applied).toBe(false);
+    expect(await stockOf(product.id)).toBe(10);
+
+    const pending = (await crmClient.approvals.list()).filter((r) => r.entity_id === po.id && r.status === 'pending');
+    expect(pending).toHaveLength(1);
+    expect(pending[0].amount).toBe(20000);
+  });
+
+  it('re-checks expense and quote approval thresholds on edit', async () => {
+    const expense = await crmClient.expenses.create({ title: 'Travel', amount: 1000 });
+    expect(expense.approval_status).toBe('approved');
+    const updatedExpense = await crmClient.expenses.update(expense.id, { amount: 8000 });
+    expect(updatedExpense.approval_status).toBe('pending');
+    expect((await crmClient.approvals.list()).some((r) => r.entity_id === expense.id && r.status === 'pending')).toBe(true);
+
+    const quote = await crmClient.quotes.create({ customer_name: 'Client', subtotal: 10000 });
+    expect(quote.approval_status).toBe('approved');
+    const updatedQuote = await crmClient.quotes.update(quote.id, { subtotal: 30000 });
+    expect(updatedQuote.approval_status).toBe('pending');
+    expect((await crmClient.approvals.list()).some((r) => r.entity_id === quote.id && r.status === 'pending')).toBe(true);
+  });
+
+  it('removes orphaned pending approval requests when deleting a PO, Expense, or Quote', async () => {
+    const supplier = await crmClient.suppliers.create({ name: 'Big Supply' });
+    const product = await makeProduct();
+    const po = await crmClient.purchases.create({ supplier_id: supplier.id, product_id: product.id, quantity: 1000, unit_cost: 20 });
+    const expense = await crmClient.expenses.create({ title: 'Big Exp', amount: 9000 });
+    const quote = await crmClient.quotes.create({ customer_name: 'Big Quote', subtotal: 30000 });
+
+    expect(await crmClient.approvals.list()).toHaveLength(3);
+
+    await crmClient.purchases.delete(po.id);
+    await crmClient.expenses.delete(expense.id);
+    await crmClient.quotes.delete(quote.id);
+
+    expect(await crmClient.approvals.list()).toHaveLength(0);
+  });
+});
+
+describe('sales delete atomicity and historical warehouse preservation', () => {
+  it('leaves sale and payment untouched when stock restoration fails on sales.delete', async () => {
+    const product = await makeProduct({ stock_quantity: 5 });
+    const sale = await crmClient.sales.create({ product_id: product.id, quantity: 2 });
+    expect((await crmClient.payments.list()).some((p) => p.reference_id === sale.id)).toBe(true);
+
+    // Simulate missing product so adjustProductStock throws.
+    await crmClient.entities.Product.delete(product.id);
+    await expect(crmClient.sales.delete(sale.id)).rejects.toThrow('Product record not found');
+
+    expect((await crmClient.sales.list()).some((s) => s.id === sale.id)).toBe(true);
+    expect((await crmClient.payments.list()).some((p) => p.reference_id === sale.id)).toBe(true);
+  });
+
+  it('does not rewrite historical warehouse_id/warehouse_name on Sale or PurchaseOrder when moving a product', async () => {
+    const wh1 = await crmClient.warehouses.create({ name: 'Warehouse Alpha', code: 'ALP' });
+    const wh2 = await crmClient.warehouses.create({ name: 'Warehouse Beta', code: 'BET' });
+    const supplier = await crmClient.suppliers.create({ name: 'Supplier One' });
+    const product = await makeProduct({ name: 'Widget V1', stock_quantity: 10, warehouse_id: wh1.id, warehouse_name: wh1.name });
+
+    const sale = await crmClient.sales.create({ product_id: product.id, quantity: 2 });
+    const po = await crmClient.purchases.create({ supplier_id: supplier.id, product_id: product.id, quantity: 5, unit_cost: 4, status: 'ordered' });
+
+    await crmClient.products.update(product.id, { name: 'Widget V2', warehouse_id: wh2.id, warehouse_name: wh2.name });
+
+    const storedSale = (await crmClient.sales.list()).find((s) => s.id === sale.id);
+    const storedPo = (await crmClient.purchases.list()).find((p) => p.id === po.id);
+    expect(storedSale.product_name).toBe('Widget V2');
+    expect(storedSale.warehouse_id).toBe(wh1.id);
+    expect(storedSale.warehouse_name).toBe('Warehouse Alpha');
+    expect(storedPo.product_name).toBe('Widget V2');
+    expect(storedPo.warehouse_id).toBe(wh1.id);
+    expect(storedPo.warehouse_name).toBe('Warehouse Alpha');
+  });
+});
+
+describe('backup import profile/counters and secureErase', () => {
+  it('restores profile without overwriting local encryptionKey and advances doc counters', async () => {
+    seedProfile({ companyName: 'Original Co', encryptionKey: 'local-enc-key', quotePrefix: 'QT' });
+    await crmClient.users.create({ full_name: 'Admin', email: 'a@test.local', role: 'admin', password: 'password-123' });
+
+    const snapshot = {
+      version: 1,
+      profile: {
+        companyName: 'Imported Co',
+        encryptionKey: 'attacker-key',
+        taxRate: 12,
+      },
+      doc_counters: { Quote: 10 },
+      payload: {
+        AppUser: await crmClient.entities.AppUser.list(),
+        Quote: [{ id: 'q-import', document_number: 'QT-0012', customer_name: 'Imp', subtotal: 50 }],
+      },
+    };
+
+    await crmClient.backups.importAll(snapshot);
+
+    const profile = api.readBusinessProfile();
+    expect(profile.companyName).toBe('Imported Co');
+    expect(profile.taxRate).toBe(12);
+    expect(profile.encryptionKey).toBe('local-enc-key');
+
+    const nextQuote = await crmClient.quotes.create({ customer_name: 'Next', subtotal: 100 });
+    expect(nextQuote.document_number).toBe('QT-0013');
+  });
+
+  it('clears ai_general_unlocked from sessionStorage on secureErase', async () => {
+    window.sessionStorage.setItem('riskflow_crm:ai_general_unlocked', 'true');
+    await crmClient.backups.secureErase({ passes: 1 });
+    expect(window.sessionStorage.getItem('riskflow_crm:ai_general_unlocked')).toBeNull();
+  });
+});
+
+describe('notifications toggles and markAllRead', () => {
+  it('respects notification preference toggles when creating notifications', async () => {
+    seedProfile({
+      notifyApprovals: false,
+      notifyConversions: false,
+      notifyLowStock: false,
+      notifyNewUsers: false,
+      notifyRiskChanges: false,
+    });
+
+    await crmClient.users.create({ full_name: 'New User', email: 'nu@test.local', role: 'user', password: 'password-123' });
+    const quote = await crmClient.quotes.create({ customer_name: 'Q', subtotal: 100 });
+    await crmClient.quotes.convertToOrder(quote.id);
+    await crmClient.expenses.create({ title: 'Big', amount: 9000 });
+    const product = await makeProduct({ stock_quantity: 5, reorder_level: 4 });
+    await crmClient.sales.create({ product_id: product.id, quantity: 2 });
+    await crmClient.entities.RiskAssessment.create({ title: 'Critical outage', severity: 'critical' });
+
+    expect(await crmClient.notifications.list()).toHaveLength(0);
+  });
+
+  it('marks all visible unread notifications as read with markAllRead', async () => {
+    await crmClient.users.create({ full_name: 'Admin', email: 'admin@test.local', role: 'admin', password: 'password-123' });
+    await crmClient.auth.login('admin@test.local', 'password-123');
+    await crmClient.entities.RiskAssessment.create({ title: 'High Risk 1', severity: 'high' });
+    await crmClient.entities.RiskAssessment.create({ title: 'Critical Risk 2', severity: 'critical' });
+
+    const before = await crmClient.notifications.list();
+    expect(before.filter((n) => !n.read).length).toBeGreaterThanOrEqual(2);
+
+    await crmClient.notifications.markAllRead();
+    const after = await crmClient.notifications.list();
+    expect(after.every((n) => n.read)).toBe(true);
+  });
+});
+
+describe('migrateStorageEncryption atomicity', () => {
+  it('rolls back modified entities if localStorage throws mid-migration', async () => {
+    await makeProduct({ name: 'Alpha' });
+    await crmClient.entities.Contact.create({ first_name: 'Bob', last_name: 'Smith' });
+    const originalProductRaw = rawStored('Product');
+    const originalContactRaw = rawStored('Contact');
+
+    const prevProfile = api.readBusinessProfile();
+    const nextProfile = { ...prevProfile, encryptionKey: 'new-encryption-key' };
+
+    const originalSetItem = Storage.prototype.setItem;
+    let writeCount = 0;
+    vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (key, value) {
+      if (key.startsWith('riskflow_crm:') && key !== PROFILE_KEY) {
+        writeCount += 1;
+        if (writeCount === 2) {
+          throw new Error('QuotaExceededError');
+        }
+      }
+      return originalSetItem.call(this, key, value);
+    });
+
+    expect(() => api.migrateStorageEncryption(prevProfile, nextProfile)).toThrow('QuotaExceededError');
+    expect(rawStored('Product')).toBe(originalProductRaw);
+    expect(rawStored('Contact')).toBe(originalContactRaw);
+  });
+});
+
+describe('seedDemoData', () => {
+  it('populates all collections with exact demo counts and is idempotent on repeat calls', async () => {
+    const first = await crmClient.seedDemoData();
+    expect(first).toMatchObject({
+      warehouses: 3,
+      suppliers: 3,
+      contacts: 8,
+      deals: 6,
+      onboardingClients: 4,
+      riskAssessments: 6,
+      products: 8,
+      sales: 6,
+      quotes: 4,
+      salesOrders: 4,
+      payments: 4,
+      purchaseOrders: 4,
+      expenses: 6,
+      activities: 8,
+    });
+
+    const products = await crmClient.products.list();
+    expect(products.filter((p) => p.stock_quantity === 0)).toHaveLength(1);
+    expect(products.filter((p) => p.stock_quantity > 0 && p.stock_quantity <= p.reorder_level)).toHaveLength(2);
+
+    const deals = await crmClient.entities.Deal.list();
+    expect(new Set(deals.map((d) => d.stage))).toEqual(
+      new Set(['discovery', 'proposal', 'negotiation', 'closed_won', 'closed_lost'])
+    );
+
+    const risks = await crmClient.entities.RiskAssessment.list();
+    expect(new Set(risks.map((r) => r.severity))).toEqual(
+      new Set(['low', 'medium', 'high', 'critical'])
+    );
+
+    // Repeat call via workspace.seedDemoData must be a no-op.
+    const second = await crmClient.workspace.seedDemoData();
+    expect(second.total).toBe(0);
+    expect(await crmClient.products.list()).toHaveLength(8);
   });
 });

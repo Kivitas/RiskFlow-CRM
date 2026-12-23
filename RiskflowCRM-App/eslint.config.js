@@ -14,7 +14,6 @@ export default [
       "src/hooks/**/*.{js,mjs,cjs,jsx}",
       "src/App.jsx",
       "src/main.jsx",
-      "src/Layout.jsx",
     ],
     ignores: ["src/components/ui/**/*"],
     ...pluginJs.configs.recommended,
@@ -40,7 +39,10 @@ export default [
       "unused-imports": pluginUnusedImports,
     },
     rules: {
+      ...pluginJs.configs.recommended.rules,
+      ...pluginReact.configs.flat.recommended.rules,
       "no-unused-vars": "off",
+      "no-undef": "error",
       "react/jsx-uses-vars": "error",
       "react/jsx-uses-react": "error",
       "unused-imports/no-unused-imports": "error",
@@ -60,6 +62,16 @@ export default [
         { ignore: ["cmdk-input-wrapper", "toast-close"] },
       ],
       "react-hooks/rules-of-hooks": "error",
+      "react-hooks/exhaustive-deps": "warn",
+    },
+  },
+  {
+    files: ["src/**/*.test.{js,mjs,cjs,jsx}"],
+    languageOptions: {
+      globals: {
+        ...globals.browser,
+        ...globals.node,
+      },
     },
   },
 ];

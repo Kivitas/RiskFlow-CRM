@@ -37,6 +37,16 @@ const buildReportRows = async () => {
   return report;
 };
 
+const SAFE_USER_FIELDS = ['id', 'full_name', 'email', 'role', 'status', 'ai_enabled', 'created_date'];
+
+const projectSafeUser = (user = {}) =>
+  SAFE_USER_FIELDS.reduce((acc, field) => {
+    if (user?.[field] !== undefined) {
+      acc[field] = user[field];
+    }
+    return acc;
+  }, {});
+
 export const DATASETS = [
   { key: 'reports', label: 'Reports Summary', fetcher: buildReportRows },
   { key: 'contacts', label: 'Contacts', fetcher: () => crmClient.entities.Contact.list() },
@@ -50,7 +60,7 @@ export const DATASETS = [
   { key: 'quotes', label: 'Quotes', fetcher: () => crmClient.quotes.list('-quote_date') },
   { key: 'salesOrders', label: 'Sales Orders', fetcher: () => crmClient.salesOrders.list('-order_date') },
   { key: 'payments', label: 'Payments', fetcher: () => crmClient.payments.list('-payment_date') },
-  { key: 'users', label: 'Users', fetcher: () => crmClient.users.list() },
+  { key: 'users', label: 'Users', fetcher: async () => (await crmClient.users.list()).map(projectSafeUser) },
   { key: 'approvals', label: 'Approvals', fetcher: () => crmClient.approvals.list('-created_date') },
   { key: 'audit', label: 'Audit Log', fetcher: () => crmClient.audit.list('-created_date') },
 ];
@@ -105,9 +115,9 @@ const restoreFormulaRows = (rows) =>
   rows.map((row) => Object.fromEntries(Object.entries(row).map(([key, value]) => [key, restoreFormulaCell(value)])));
 
 // Union of the keys of every row, in first-seen order.
-const collectColumns = (rows) => {
+export const collectColumns = (rows = []) => {
   const seen = new Set();
-  rows.forEach((row) => Object.keys(row).forEach((key) => seen.add(key)));
+  rows.forEach((row) => Object.keys(row || {}).forEach((key) => seen.add(key)));
   return [...seen];
 };
 
@@ -125,14 +135,15 @@ const xmlEscape = (value) =>
     .replace(/'/g, '&apos;');
 
 const parseCsv = (text) => {
+  const source = String(text ?? '').replace(/^\uFEFF/, '');
   const rows = [];
   let row = [];
   let cell = '';
   let quoted = false;
 
-  for (let index = 0; index < text.length; index += 1) {
-    const char = text[index];
-    const next = text[index + 1];
+  for (let index = 0; index < source.length; index += 1) {
+    const char = source[index];
+    const next = source[index + 1];
     if (quoted) {
       if (char === '"' && next === '"') {
         cell += '"';
@@ -165,11 +176,38 @@ const parseCsv = (text) => {
     .map((cells) => Object.fromEntries(headers.map((header, index) => [header || `Column ${index + 1}`, cells[index] ?? ''])));
 };
 
+const MAX_ODS_COMPRESSED_BYTES = 10 * 1024 * 1024;
+const MAX_ODS_DECOMPRESSED_BYTES = 25 * 1024 * 1024;
+
 const parseOds = (buffer) => {
-  const files = unzipSync(new Uint8Array(buffer));
+  const bytes = new Uint8Array(buffer);
+  if (bytes.byteLength > MAX_ODS_COMPRESSED_BYTES) {
+    throw new Error('ODS file exceeds the 10 MB compressed size limit.');
+  }
+
+  let totalInflatedBytes = 0;
+  const files = unzipSync(bytes, {
+    filter: (file) => {
+      if (file.name !== 'content.xml') {
+        return false;
+      }
+      const inflatedSize = Number(file.originalSize || 0);
+      if (inflatedSize > MAX_ODS_DECOMPRESSED_BYTES) {
+        throw new Error('ODS content.xml exceeds the 25 MB decompressed size limit.');
+      }
+      totalInflatedBytes += inflatedSize;
+      if (totalInflatedBytes > MAX_ODS_DECOMPRESSED_BYTES) {
+        throw new Error('ODS archive exceeds the 25 MB decompressed size limit.');
+      }
+      return true;
+    },
+  });
   const content = files['content.xml'];
   if (!content) {
     throw new Error('Invalid ODS file: content.xml missing.');
+  }
+  if (content.byteLength > MAX_ODS_DECOMPRESSED_BYTES) {
+    throw new Error('ODS content.xml exceeds the 25 MB decompressed size limit.');
   }
   const xml = strFromU8(content);
   const doc = new DOMParser().parseFromString(xml, 'application/xml');
@@ -272,7 +310,8 @@ const buildImportPayload = (targetKey, row) => {
   }
 
   if (targetKey === 'sales') {
-    return {
+    const productId = String(pick(row, ['product_id', 'product id'], '') ?? '').trim();
+    const payload = {
       product_name: pick(row, ['product', 'product name', 'item']) || 'Imported sale',
       customer_name: pick(row, ['customer', 'customer name', 'client']),
       customer_email: pick(row, ['email', 'customer email']),
@@ -284,6 +323,10 @@ const buildImportPayload = (targetKey, row) => {
       channel: pick(row, ['channel'], 'imported') || 'imported',
       sale_date: pick(row, ['date', 'sale date', 'sale_date']) || new Date().toISOString().slice(0, 10),
     };
+    if (productId) {
+      payload.product_id = productId;
+    }
+    return payload;
   }
 
   if (targetKey === 'suppliers') {
@@ -309,18 +352,28 @@ const buildImportPayload = (targetKey, row) => {
   }
 
   if (targetKey === 'quotes') {
-    return {
+    const rawTaxRate = String(pick(row, ['tax rate', 'tax_rate'], '') ?? '').trim();
+    const rawTaxAmount = String(pick(row, ['tax', 'tax amount', 'tax_amount'], '') ?? '').trim();
+    const rawTotalAmount = String(pick(row, ['total', 'total amount', 'total_amount'], '') ?? '').trim();
+    const payload = {
       title: pick(row, ['title', 'quote', 'description']) || 'Imported quote',
       customer_name: pick(row, ['customer', 'customer name', 'client']),
       subtotal: safeNumber(pick(row, ['subtotal', 'amount'])),
-      tax_rate: safeNumber(pick(row, ['tax rate', 'tax_rate'])),
-      tax_amount: safeNumber(pick(row, ['tax', 'tax amount', 'tax_amount'])),
       discount_amount: safeNumber(pick(row, ['discount', 'discount amount', 'discount_amount'])),
-      total_amount: safeNumber(pick(row, ['total', 'total amount'])),
       quote_date: pick(row, ['date', 'quote date', 'quote_date']) || new Date().toISOString().slice(0, 10),
       valid_until: pick(row, ['valid until', 'valid_until']),
       notes: pick(row, ['notes', 'memo']),
     };
+    if (rawTaxRate !== '') {
+      payload.tax_rate = safeNumber(rawTaxRate);
+    }
+    if (rawTaxAmount !== '') {
+      payload.tax_amount = safeNumber(rawTaxAmount);
+    }
+    if (rawTotalAmount !== '') {
+      payload.total_amount = safeNumber(rawTotalAmount);
+    }
+    return payload;
   }
 
   return row;
@@ -367,7 +420,8 @@ export const exportRowsToOds = (rows, label) => {
 
 export const exportRowsToPdf = ({ rows, label, title, subtitle }) => {
   const normalized = normalizeRows(rows);
-  const columns = normalized.length ? Object.keys(normalized[0]) : ['No data'];
+  const keys = collectColumns(normalized);
+  const columns = keys.length ? keys : ['No data'];
   const body = normalized.length
     ? normalized.map((row) => columns.map((column) => String(row[column] ?? '')))
     : [['No records available']];
@@ -409,7 +463,7 @@ export const parseSpreadsheetFile = async (file) => {
       workbook: null,
       sheetName: file.name,
       rows,
-      columns: rows.length ? Object.keys(rows[0]) : [],
+      columns: collectColumns(rows),
     };
   }
 
@@ -419,7 +473,7 @@ export const parseSpreadsheetFile = async (file) => {
       workbook: null,
       sheetName: file.name,
       rows,
-      columns: rows.length ? Object.keys(rows[0]) : [],
+      columns: collectColumns(rows),
     };
   }
 
@@ -495,6 +549,11 @@ export const importRowsToDataset = async (targetKey, rows) => {
     return { imported: 0, failed: 0, skipped: 0, errors: [], target, analysisOnly: true };
   }
 
+  let productsCache = null;
+  if (targetKey === 'sales' && typeof crmClient.products?.list === 'function') {
+    productsCache = await crmClient.products.list();
+  }
+
   let imported = 0;
   let skipped = 0;
   const errors = [];
@@ -518,7 +577,18 @@ export const importRowsToDataset = async (targetKey, rows) => {
       } else if (targetKey === 'products') {
         await crmClient.products.create(payload);
       } else if (targetKey === 'sales') {
-        await crmClient.entities.Sale.create(payload);
+        if (!payload.product_id && Array.isArray(productsCache) && productsCache.length > 0) {
+          const rawSku = String(pick(row, ['sku', 'product sku', 'item code'], '') ?? '').trim().toLowerCase();
+          const rawName = String(payload.product_name || '').trim().toLowerCase();
+          const matchedProduct = productsCache.find((product) =>
+            (rawSku && String(product.sku || '').trim().toLowerCase() === rawSku) ||
+            (rawName && String(product.name || '').trim().toLowerCase() === rawName)
+          );
+          if (matchedProduct?.id) {
+            payload.product_id = matchedProduct.id;
+          }
+        }
+        await crmClient.sales.create(payload);
       } else if (targetKey === 'suppliers') {
         await crmClient.suppliers.create(payload);
       } else if (targetKey === 'expenses') {
@@ -533,6 +603,30 @@ export const importRowsToDataset = async (targetKey, rows) => {
   }
 
   return { imported, failed: errors.length, skipped, errors, target };
+};
+
+const CSV_TEMPLATE_COLUMNS = {
+  contacts: ['first_name', 'last_name', 'email', 'phone', 'company', 'status', 'source'],
+  deals: ['title', 'contact_name', 'company', 'stage', 'value', 'expected_close_date', 'notes'],
+  products: ['name', 'sku', 'category', 'stock_quantity', 'reorder_level', 'unit_price', 'cost_price', 'status'],
+  sales: ['product_id', 'product_name', 'sku', 'customer_name', 'customer_email', 'customer_phone', 'quantity', 'unit_price', 'total_amount', 'payment_status', 'channel', 'sale_date'],
+  suppliers: ['name', 'email', 'phone', 'category', 'status', 'payment_terms'],
+  expenses: ['title', 'amount', 'category', 'expense_date', 'payment_status', 'notes'],
+  quotes: ['title', 'customer_name', 'subtotal', 'tax_rate', 'tax_amount', 'discount_amount', 'total_amount', 'quote_date', 'valid_until', 'notes'],
+  risks: ['title', 'category', 'severity', 'likelihood', 'impact', 'status', 'owner', 'mitigation_plan'],
+  purchaseOrders: ['supplier_name', 'product_name', 'quantity', 'unit_cost', 'total_amount', 'order_date', 'expected_date', 'status'],
+  salesOrders: ['title', 'customer_name', 'subtotal', 'tax_rate', 'tax_amount', 'discount_amount', 'total_amount', 'order_date', 'status', 'notes'],
+  payments: ['reference_type', 'reference_id', 'amount', 'payment_date', 'payment_method', 'status', 'notes'],
+  users: [...SAFE_USER_FIELDS],
+  approvals: ['entity_type', 'entity_id', 'title', 'amount', 'threshold', 'requested_role', 'status', 'decision_note'],
+  audit: ['action', 'entity_type', 'entity_id', 'entity_label', 'actor_name', 'created_date'],
+};
+
+export const generateCsvTemplate = (datasetKey) => {
+  if (!Object.prototype.hasOwnProperty.call(CSV_TEMPLATE_COLUMNS, datasetKey)) {
+    throw new Error(`No CSV template available for "${datasetKey}".`);
+  }
+  return CSV_TEMPLATE_COLUMNS[datasetKey].map(csvEscape).join(',');
 };
 
 export const getDatasetByKey = (key) => DATASETS.find((dataset) => dataset.key === key) || DATASETS[0];

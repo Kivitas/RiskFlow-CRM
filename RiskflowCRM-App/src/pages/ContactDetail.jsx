@@ -5,42 +5,38 @@ import { useParams, useNavigate, Link } from 'react-router-dom';
 import {
   ArrowLeft, Mail, Phone, Building2, Calendar,
   Plus, Pencil, Trash2, Globe, TrendingUp, MessageSquare, CheckSquare,
-  Users, ShieldAlert, Clock
+  Users, ShieldAlert, Clock, AlertCircle, RotateCw
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
 import { Badge } from '@/components/ui/badge';
 import { Textarea } from '@/components/ui/textarea';
 import { Skeleton } from '@/components/ui/skeleton';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { toast } from '@/components/ui/use-toast';
+import EmptyState from '@/components/shared/EmptyState';
 import { cn } from '@/lib/utils';
-import { format, isValid, parseISO } from 'date-fns';
+import { safeFormatDate } from '@/lib/dateUtils';
 import ContactFormDialog from '@/components/contacts/ContactFormDialog';
+import DealFormDialog from '@/components/deals/DealFormDialog';
 import { useConfirm } from '@/lib/ConfirmContext';
 import { useCurrency } from '@/lib/CurrencyContext';
 
 const statusColors = {
-  lead: 'bg-blue-100 text-blue-700 border-blue-200',
-  prospect: 'bg-amber-100 text-amber-700 border-amber-200',
-  customer: 'bg-green-100 text-green-700 border-green-200',
-  churned: 'bg-red-100 text-red-700 border-red-200',
+  lead: 'bg-blue-500/10 text-blue-700 dark:text-blue-300 border-blue-500/25',
+  prospect: 'bg-amber-500/10 text-amber-700 dark:text-amber-300 border-amber-500/25',
+  customer: 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border-emerald-500/25',
+  churned: 'bg-red-500/10 text-red-700 dark:text-red-300 border-red-500/25',
 };
 
 const activityTypeConfig = {
-  call: { icon: Phone, color: 'text-blue-600', bg: 'bg-blue-50' },
-  email: { icon: Mail, color: 'text-purple-600', bg: 'bg-purple-50' },
-  meeting: { icon: Users, color: 'text-teal-600', bg: 'bg-teal-50' },
-  note: { icon: MessageSquare, color: 'text-amber-600', bg: 'bg-amber-50' },
-  task: { icon: CheckSquare, color: 'text-green-600', bg: 'bg-green-50' },
+  call: { icon: Phone, color: 'text-blue-600 dark:text-blue-400', bg: 'bg-blue-500/10' },
+  email: { icon: Mail, color: 'text-purple-600 dark:text-purple-400', bg: 'bg-purple-500/10' },
+  meeting: { icon: Users, color: 'text-teal-600 dark:text-teal-400', bg: 'bg-teal-500/10' },
+  note: { icon: MessageSquare, color: 'text-amber-600 dark:text-amber-400', bg: 'bg-amber-500/10' },
+  task: { icon: CheckSquare, color: 'text-emerald-600 dark:text-emerald-400', bg: 'bg-emerald-500/10' },
   deal_update: { icon: TrendingUp, color: 'text-primary', bg: 'bg-primary/10' },
   risk_alert: { icon: ShieldAlert, color: 'text-destructive', bg: 'bg-destructive/10' },
-};
-
-// parseISO never throws (it returns an Invalid Date) and format() throws on that, so guard both.
-const formatDate = (value, pattern) => {
-  if (!value) return '-';
-  const date = parseISO(String(value));
-  return isValid(date) ? format(date, pattern) : '-';
 };
 
 export default function ContactDetail() {
@@ -50,36 +46,42 @@ export default function ContactDetail() {
   const { formatMoney } = useCurrency();
   const confirm = useConfirm();
   const [editOpen, setEditOpen] = useState(false);
+  const [dealDialogOpen, setDealDialogOpen] = useState(false);
   const [activityType, setActivityType] = useState('note');
   const [activityTitle, setActivityTitle] = useState('');
   const [activityDesc, setActivityDesc] = useState('');
   const [showActivityForm, setShowActivityForm] = useState(false);
 
-  const { data: contact, isLoading } = useQuery({
+  const { data: contact, isLoading, isError, error, refetch } = useQuery({
     queryKey: ['contact', id],
     queryFn: async () => {
       const all = await crmClient.entities.Contact.list();
-      return all.find(c => c.id === id);
+      return all.find((c) => c.id === id) || null;
     },
   });
 
   const { data: deals = [] } = useQuery({
     queryKey: ['deals'],
-    queryFn: () => crmClient.entities.Deal.list(),
+    queryFn: () => crmClient.entities.Deal.list('-created_date'),
   });
 
   const { data: activities = [] } = useQuery({
     queryKey: ['activities'],
-    queryFn: () => crmClient.entities.Activity.list('-created_date', 50),
+    queryFn: () => crmClient.entities.Activity.list('-created_date', 500),
   });
 
-  const contactDeals = deals.filter(d =>
-    d.contact_id === id || d.contact_name === `${contact?.first_name} ${contact?.last_name}`
-  );
+  const fullName = `${contact?.first_name || ''} ${contact?.last_name || ''}`.trim();
+  const normalizedName = fullName.toLowerCase();
 
-  const contactActivities = activities.filter(a =>
-    a.related_id === id || a.contact_name === `${contact?.first_name} ${contact?.last_name}`
-  );
+  const contactDeals = deals.filter((d) => {
+    if (d.contact_id) return d.contact_id === id;
+    return Boolean(normalizedName) && String(d.contact_name || '').trim().toLowerCase() === normalizedName;
+  });
+
+  const contactActivities = activities.filter((a) => {
+    if (a.related_id) return a.related_id === id;
+    return Boolean(normalizedName) && String(a.contact_name || '').trim().toLowerCase() === normalizedName;
+  });
 
   const updateMutation = useMutation({
     mutationFn: (data) => crmClient.entities.Contact.update(id, data),
@@ -89,6 +91,7 @@ export default function ContactDetail() {
       qc.invalidateQueries({ queryKey: ['deals'] });
       qc.invalidateQueries({ queryKey: ['activities'] });
       setEditOpen(false);
+      toast({ title: 'Contact updated' });
     },
     onError: (e) => toast({ title: 'Contact save failed', description: e.message, variant: 'destructive' }),
   });
@@ -99,9 +102,20 @@ export default function ContactDetail() {
       qc.invalidateQueries({ queryKey: ['contacts'] });
       qc.invalidateQueries({ queryKey: ['deals'] });
       qc.invalidateQueries({ queryKey: ['activities'] });
+      toast({ title: 'Contact deleted' });
       navigate('/contacts');
     },
     onError: (e) => toast({ title: 'Delete failed', description: e.message, variant: 'destructive' }),
+  });
+
+  const createDealMutation = useMutation({
+    mutationFn: (data) => crmClient.entities.Deal.create(data),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ['deals'] });
+      setDealDialogOpen(false);
+      toast({ title: 'Deal created', description: `Linked to ${fullName || 'this contact'}.` });
+    },
+    onError: (e) => toast({ title: 'Deal save failed', description: e.message, variant: 'destructive' }),
   });
 
   const addActivityMutation = useMutation({
@@ -111,19 +125,30 @@ export default function ContactDetail() {
       setActivityTitle('');
       setActivityDesc('');
       setShowActivityForm(false);
+      toast({ title: 'Activity logged' });
     },
     onError: (e) => toast({ title: 'Activity save failed', description: e.message, variant: 'destructive' }),
   });
 
-  const handleAddActivity = () => {
+  const deleteActivityMutation = useMutation({
+    mutationFn: (activityId) => crmClient.entities.Activity.delete(activityId),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ['activities'] });
+      toast({ title: 'Activity deleted' });
+    },
+    onError: (e) => toast({ title: 'Delete failed', description: e.message, variant: 'destructive' }),
+  });
+
+  const handleAddActivity = (e) => {
+    e?.preventDefault();
     if (!activityTitle.trim() || !contact) return;
     addActivityMutation.mutate({
       type: activityType,
-      title: activityTitle,
-      description: activityDesc,
+      title: activityTitle.trim(),
+      description: activityDesc.trim(),
       related_entity: 'Contact',
       related_id: id,
-      contact_name: `${contact.first_name} ${contact.last_name}`,
+      contact_name: fullName,
     });
   };
 
@@ -143,13 +168,35 @@ export default function ContactDetail() {
     </div>
   );
 
-  if (!contact) return (
-    <div className="text-center py-20 text-muted-foreground">Contact not found.</div>
+  if (isError) return (
+    <div className="bg-card rounded-xl border border-destructive/30 p-8 text-center">
+      <AlertCircle className="w-8 h-8 text-destructive mx-auto mb-3" />
+      <h3 className="text-base font-semibold text-foreground mb-1">Could not load contact</h3>
+      <p className="text-sm text-muted-foreground mb-4">{error?.message || 'An unexpected error occurred.'}</p>
+      <div className="flex items-center justify-center gap-2">
+        <Button type="button" variant="outline" size="sm" onClick={() => refetch()}>
+          <RotateCw className="w-4 h-4 mr-1.5" />Retry
+        </Button>
+        <Button type="button" variant="ghost" size="sm" onClick={() => navigate('/contacts')}>
+          <ArrowLeft className="w-4 h-4 mr-1.5" />Back to Contacts
+        </Button>
+      </div>
+    </div>
   );
 
-  const initials = `${contact.first_name?.[0] || ''}${contact.last_name?.[0] || ''}`.toUpperCase();
-  const totalDealValue = contactDeals.reduce((s, d) => s + (d.value || 0), 0);
-  const wonDeals = contactDeals.filter(d => d.stage === 'closed_won');
+  if (!contact) return (
+    <EmptyState
+      icon={Users}
+      title="Contact not found"
+      description="This contact may have been deleted or the link is no longer valid."
+      actionLabel="Back to Contacts"
+      onAction={() => navigate('/contacts')}
+    />
+  );
+
+  const initials = `${contact.first_name?.trim()?.[0] || ''}${contact.last_name?.trim()?.[0] || ''}`.toUpperCase() || contact.email?.[0]?.toUpperCase() || '?';
+  const totalDealValue = contactDeals.reduce((s, d) => s + (Number(d.value) || 0), 0);
+  const wonDeals = contactDeals.filter((d) => d.stage === 'closed_won');
 
   return (
     <div>
@@ -160,25 +207,29 @@ export default function ContactDetail() {
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
-
         {/* LEFT - Profile Card */}
         <div className="lg:col-span-1 space-y-4">
           <div className="bg-card rounded-xl border border-border p-6">
-            <div className="flex items-start justify-between mb-4">
-              <div className="flex items-center gap-4">
+            <div className="flex items-start justify-between gap-2 mb-4">
+              <div className="flex items-center gap-4 min-w-0">
                 <div className="w-14 h-14 rounded-2xl bg-primary/10 flex items-center justify-center text-xl font-bold text-primary flex-shrink-0">
                   {initials}
                 </div>
-                <div>
-                  <h1 className="text-lg font-bold text-card-foreground">{contact.first_name} {contact.last_name}</h1>
-                  <p className="text-sm text-muted-foreground">{contact.job_title || 'No title'}</p>
+                <div className="min-w-0">
+                  <h1 className="text-lg font-bold text-card-foreground truncate">{fullName || contact.email || 'Unnamed Contact'}</h1>
+                  <p className="text-sm text-muted-foreground truncate">{contact.job_title || 'No title'}</p>
                 </div>
               </div>
-              <div className="flex gap-1.5">
-                <Button variant="ghost" size="icon" className="h-8 w-8" aria-label={`Edit ${contact.first_name} ${contact.last_name}`} onClick={() => setEditOpen(true)}>
+              <div className="flex gap-1 flex-shrink-0">
+                <Button type="button" variant="ghost" size="icon" className="h-8 w-8" aria-label={`Edit ${fullName || 'contact'}`} onClick={() => setEditOpen(true)}>
                   <Pencil className="w-3.5 h-3.5" />
                 </Button>
-                <Button variant="ghost" size="icon" className="h-8 w-8 text-destructive hover:text-destructive" aria-label={`Delete ${contact.first_name} ${contact.last_name}`}
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon"
+                  className="h-8 w-8 text-destructive hover:text-destructive"
+                  aria-label={`Delete ${fullName || 'contact'}`}
                   onClick={async () => {
                     const confirmed = await confirm({
                       title: 'Delete contact?',
@@ -187,14 +238,15 @@ export default function ContactDetail() {
                       destructive: true,
                     });
                     if (confirmed) deleteMutation.mutate();
-                  }}>
+                  }}
+                >
                   <Trash2 className="w-3.5 h-3.5" />
                 </Button>
               </div>
             </div>
 
-            <Badge variant="outline" className={cn("text-xs capitalize mb-4", statusColors[contact.status])}>
-              {contact.status}
+            <Badge variant="outline" className={cn('text-xs capitalize mb-4', statusColors[contact.status])}>
+              {contact.status || 'unknown'}
             </Badge>
 
             <div className="space-y-3">
@@ -234,14 +286,14 @@ export default function ContactDetail() {
                 <div className="w-7 h-7 rounded-lg bg-muted flex items-center justify-center flex-shrink-0">
                   <Calendar className="w-3.5 h-3.5" />
                 </div>
-                <span>Added {formatDate(contact.created_date, 'MMM d, yyyy')}</span>
+                <span>Added {safeFormatDate(contact.created_date, 'MMM d, yyyy')}</span>
               </div>
             </div>
 
             {contact.notes && (
               <div className="mt-4 pt-4 border-t border-border">
                 <p className="text-xs font-semibold text-muted-foreground uppercase tracking-wider mb-1.5">Notes</p>
-                <p className="text-sm text-card-foreground leading-relaxed">{contact.notes}</p>
+                <p className="text-sm text-card-foreground leading-relaxed whitespace-pre-wrap">{contact.notes}</p>
               </div>
             )}
           </div>
@@ -260,7 +312,7 @@ export default function ContactDetail() {
               </div>
               <div className="flex justify-between items-center">
                 <span className="text-sm text-muted-foreground">Deals Won</span>
-                <span className="text-sm font-bold text-accent">{wonDeals.length}</span>
+                <span className="text-sm font-bold text-emerald-600 dark:text-emerald-400">{wonDeals.length}</span>
               </div>
               <div className="flex justify-between items-center">
                 <span className="text-sm text-muted-foreground">Total Deal Value</span>
@@ -272,34 +324,42 @@ export default function ContactDetail() {
 
         {/* RIGHT - Deals + Activity */}
         <div className="lg:col-span-2 space-y-4">
-
           {/* Deals */}
           <div className="bg-card rounded-xl border border-border p-5">
-            <div className="flex items-center justify-between mb-4">
+            <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
               <h3 className="text-sm font-semibold text-card-foreground">Deals</h3>
-              <Link to="/deals">
-                <Button variant="outline" size="sm" className="text-xs h-7">View All</Button>
-              </Link>
+              <div className="flex items-center gap-2">
+                <Button type="button" size="sm" className="text-xs h-7" onClick={() => setDealDialogOpen(true)}>
+                  <Plus className="w-3.5 h-3.5 mr-1" />Add Deal
+                </Button>
+                <Button asChild variant="outline" size="sm" className="text-xs h-7">
+                  <Link to="/deals">View All</Link>
+                </Button>
+              </div>
             </div>
             {contactDeals.length === 0 ? (
               <p className="text-sm text-muted-foreground py-6 text-center">No deals linked to this contact yet.</p>
             ) : (
               <div className="space-y-2">
-                {contactDeals.map(deal => (
-                  <div key={deal.id} className="flex items-center justify-between p-3 rounded-lg bg-muted/30 hover:bg-muted/50 transition-colors">
-                    <div>
-                      <p className="text-sm font-medium text-card-foreground">{deal.title}</p>
+                {contactDeals.map((deal) => (
+                  <Link
+                    key={deal.id}
+                    to="/deals"
+                    className="flex items-center justify-between p-3 rounded-lg bg-muted/30 hover:bg-muted/60 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  >
+                    <div className="min-w-0 pr-3">
+                      <p className="text-sm font-medium text-card-foreground truncate">{deal.title}</p>
                       <p className="text-xs text-muted-foreground capitalize mt-0.5">
-                        {deal.stage?.replace(/_/g, ' ')} | {deal.probability ?? 0}% probability
+                        {deal.stage?.replace(/_/g, ' ') || 'discovery'} | {deal.probability ?? 0}% probability
                       </p>
                     </div>
-                    <div className="text-right">
-                      <p className="text-sm font-bold text-card-foreground">{formatMoney(deal.value)}</p>
+                    <div className="text-right flex-shrink-0">
+                      <p className="text-sm font-bold text-card-foreground">{formatMoney(deal.value || 0)}</p>
                       {deal.expected_close_date && (
-                        <p className="text-xs text-muted-foreground">{formatDate(deal.expected_close_date, 'MMM d')}</p>
+                        <p className="text-xs text-muted-foreground">{safeFormatDate(deal.expected_close_date, 'MMM d')}</p>
                       )}
                     </div>
-                  </div>
+                  </Link>
                 ))}
               </div>
             )}
@@ -307,18 +367,20 @@ export default function ContactDetail() {
 
           {/* Activity Timeline */}
           <div className="bg-card rounded-xl border border-border p-5">
-            <div className="flex items-center justify-between mb-4">
+            <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
               <h3 className="text-sm font-semibold text-card-foreground">Activity Timeline</h3>
-              <Button size="sm" variant="outline" className="text-xs h-7" onClick={() => setShowActivityForm(v => !v)}>
+              <Button type="button" size="sm" variant="outline" className="text-xs h-7" onClick={() => setShowActivityForm((v) => !v)}>
                 <Plus className="w-3.5 h-3.5 mr-1" />Log Activity
               </Button>
             </div>
 
             {showActivityForm && (
-              <div className="mb-4 p-4 bg-muted/30 rounded-lg border border-border space-y-3">
+              <form onSubmit={handleAddActivity} className="mb-4 p-4 bg-muted/30 rounded-lg border border-border space-y-3">
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <Select value={activityType} onValueChange={setActivityType}>
-                    <SelectTrigger className="h-8 text-xs"><SelectValue /></SelectTrigger>
+                    <SelectTrigger className="h-8 text-xs" aria-label="Activity type">
+                      <SelectValue />
+                    </SelectTrigger>
                     <SelectContent>
                       <SelectItem value="note">Note</SelectItem>
                       <SelectItem value="call">Call</SelectItem>
@@ -327,12 +389,13 @@ export default function ContactDetail() {
                       <SelectItem value="task">Task</SelectItem>
                     </SelectContent>
                   </Select>
-                  <input
+                  <Input
                     aria-label="Activity title"
-                    className="h-8 rounded-md border border-input bg-background px-3 text-xs w-full focus:outline-none focus:ring-2 focus:ring-ring"
+                    className="h-8 text-xs"
                     placeholder="Title *"
                     value={activityTitle}
-                    onChange={e => setActivityTitle(e.target.value)}
+                    onChange={(e) => setActivityTitle(e.target.value)}
+                    required
                   />
                 </div>
                 <Textarea
@@ -340,37 +403,63 @@ export default function ContactDetail() {
                   className="text-xs min-h-[60px]"
                   placeholder="Description (optional)"
                   value={activityDesc}
-                  onChange={e => setActivityDesc(e.target.value)}
+                  onChange={(e) => setActivityDesc(e.target.value)}
                 />
                 <div className="flex gap-2 justify-end">
-                  <Button size="sm" variant="outline" className="text-xs h-7" onClick={() => setShowActivityForm(false)}>Cancel</Button>
-                  <Button size="sm" className="text-xs h-7" onClick={handleAddActivity} disabled={!activityTitle.trim() || addActivityMutation.isPending}>Save</Button>
+                  <Button type="button" size="sm" variant="outline" className="text-xs h-7" onClick={() => setShowActivityForm(false)}>Cancel</Button>
+                  <Button type="submit" size="sm" className="text-xs h-7" disabled={!activityTitle.trim() || addActivityMutation.isPending}>
+                    {addActivityMutation.isPending ? 'Saving…' : 'Save'}
+                  </Button>
                 </div>
-              </div>
+              </form>
             )}
 
             {contactActivities.length === 0 ? (
               <p className="text-sm text-muted-foreground py-6 text-center">No activity logged yet. Log a call, email, or note above.</p>
             ) : (
-              <div className="space-y-3 max-h-[400px] overflow-y-auto pr-1">
-                {contactActivities.map(activity => {
+              <div className="space-y-3 max-h-[420px] overflow-y-auto pr-1">
+                {contactActivities.map((activity) => {
                   const cfg = activityTypeConfig[activity.type] || activityTypeConfig.note;
                   const Icon = cfg.icon;
                   return (
-                    <div key={activity.id} className="flex gap-3">
-                      <div className={cn("w-8 h-8 rounded-lg flex items-center justify-center flex-shrink-0 mt-0.5", cfg.bg)}>
-                        <Icon className={cn("w-3.5 h-3.5", cfg.color)} />
+                    <div key={activity.id} className="flex gap-3 group">
+                      <div className={cn('w-8 h-8 rounded-lg flex items-center justify-center flex-shrink-0 mt-0.5', cfg.bg)}>
+                        <Icon className={cn('w-3.5 h-3.5', cfg.color)} />
                       </div>
                       <div className="flex-1 min-w-0">
                         <div className="flex items-start justify-between gap-2">
                           <p className="text-sm font-medium text-card-foreground">{activity.title}</p>
-                          <span className="text-[10px] text-muted-foreground flex-shrink-0 flex items-center gap-1 mt-0.5">
-                            <Clock className="w-3 h-3" />
-                            {formatDate(activity.created_date, 'MMM d, h:mm a')}
-                          </span>
+                          <div className="flex items-center gap-1.5 flex-shrink-0">
+                            <span className="text-[10px] text-muted-foreground flex items-center gap-1">
+                              <Clock className="w-3 h-3" />
+                              {safeFormatDate(activity.created_date, 'MMM d, h:mm a')}
+                            </span>
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="icon"
+                              aria-label={`Delete activity ${activity.title}`}
+                              className="h-6 w-6 text-muted-foreground hover:text-destructive opacity-100 sm:opacity-0 sm:group-hover:opacity-100 sm:focus-within:opacity-100 transition-opacity"
+                              onClick={async () => {
+                                const confirmed = await confirm({
+                                  title: 'Delete activity?',
+                                  description: `Remove "${activity.title}" from the activity timeline.`,
+                                  confirmLabel: 'Delete activity',
+                                  destructive: true,
+                                });
+                                if (confirmed) deleteActivityMutation.mutate(activity.id);
+                              }}
+                            >
+                              <Trash2 className="w-3 h-3" />
+                            </Button>
+                          </div>
                         </div>
-                        {activity.description && <p className="text-xs text-muted-foreground mt-0.5 leading-relaxed">{activity.description}</p>}
-                        <span className="text-[10px] text-muted-foreground capitalize mt-0.5 inline-block">{activity.type?.replace(/_/g, ' ')}</span>
+                        {activity.description && (
+                          <p className="text-xs text-muted-foreground mt-0.5 leading-relaxed whitespace-pre-wrap">{activity.description}</p>
+                        )}
+                        <span className="text-[10px] text-muted-foreground capitalize mt-0.5 inline-block">
+                          {activity.type?.replace(/_/g, ' ')}
+                        </span>
                       </div>
                     </div>
                   );
@@ -381,7 +470,22 @@ export default function ContactDetail() {
         </div>
       </div>
 
-      <ContactFormDialog open={editOpen} onOpenChange={setEditOpen} contact={contact} isSaving={updateMutation.isPending} onSave={(data) => updateMutation.mutate(data)} />
+      <ContactFormDialog
+        open={editOpen}
+        onOpenChange={setEditOpen}
+        contact={contact}
+        isSaving={updateMutation.isPending}
+        onSave={(data) => updateMutation.mutate(data)}
+      />
+
+      <DealFormDialog
+        open={dealDialogOpen}
+        onOpenChange={setDealDialogOpen}
+        deal={null}
+        defaultContact={{ id, name: fullName }}
+        isSaving={createDealMutation.isPending}
+        onSave={(data) => createDealMutation.mutate(data)}
+      />
     </div>
   );
 }

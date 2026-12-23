@@ -257,11 +257,23 @@ export function BusinessProvider({ children }) {
   }, []);
 
   const clearPassword = useCallback(() => {
-    const next = { ...readBusinessProfile(), appPassword: '', appPasswordHash: '' };
-    writeBusinessProfile(next);
-    setStored(next);
-    window.sessionStorage.setItem(SESSION_UNLOCK_KEY, 'true');
-    setIsUnlocked(true);
+    const runClear = async () => {
+      try {
+        await migrateLegacyProfileSecrets();
+      } catch (error) {
+        console.error('Failed to upgrade legacy workspace secrets', error);
+      }
+      const next = { ...readBusinessProfile(), appPassword: '', appPasswordHash: '' };
+      writeBusinessProfile(next);
+      setStored(next);
+      window.sessionStorage.setItem(SESSION_UNLOCK_KEY, 'true');
+      setIsUnlocked(true);
+      return toPublicProfile(next);
+    };
+
+    const run = profileSaveQueue.then(runClear);
+    profileSaveQueue = run.catch(() => {});
+    return run;
   }, []);
 
   // Async, like unlockApp. Callers must `await` the result.

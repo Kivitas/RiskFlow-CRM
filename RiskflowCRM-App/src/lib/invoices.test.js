@@ -22,6 +22,10 @@ vi.mock('jspdf', () => {
     splitTextToSize(text) {
       return [text];
     }
+
+    get internal() {
+      return { pageSize: { getHeight: () => 297 } };
+    }
   }
   return { default: FakeJsPDF };
 });
@@ -29,11 +33,12 @@ vi.mock('jspdf', () => {
 vi.mock('jspdf-autotable', () => ({
   default: vi.fn((doc, options) => {
     pdf.tables.push(options);
-    doc.lastAutoTable = { finalY: 120 };
+    doc.lastAutoTable = { finalY: pdf.finalY ?? 120 };
   }),
 }));
 
 import {
+  exportPurchaseOrderPdf,
   generateDealInvoicePdf,
   generateQuotePdf,
   generateSaleInvoicePdf,
@@ -55,6 +60,7 @@ const profile = {
 beforeEach(() => {
   pdf.docs.length = 0;
   pdf.tables.length = 0;
+  pdf.finalY = undefined;
   vi.useFakeTimers({ toFake: ['Date'] });
   vi.setSystemTime(new Date('2024-03-15T12:00:00Z'));
 });
@@ -81,13 +87,19 @@ describe('generateSaleInvoicePdf', () => {
     channel: 'web',
   };
 
-  it('draws the brand header, invoice number and today\'s date', () => {
+  it('draws the brand header, invoice number and actual sale date', () => {
     generateSaleInvoicePdf({ profile, sale, currencyInfo: { code: 'USD' } });
     const texts = textsOf();
     expect(texts).toContain('Acme Ltd');
     expect(texts).toContain('Sales Invoice');
     expect(texts).toContain('No: INV-1001');
-    expect(texts).toContain('Date: 2024-03-15');
+    expect(texts).toContain('Date: 2024-03-01');
+  });
+
+  it('falls back to today\'s date when sale_date is absent', () => {
+    const { sale_date: _ignored, ...withoutDate } = sale;
+    generateSaleInvoicePdf({ profile, sale: withoutDate, currencyInfo: { code: 'USD' } });
+    expect(textsOf()).toContain('Date: 2024-03-15');
   });
 
   it('formats subtotal, tax and grand total in the document currency', () => {
@@ -348,5 +360,136 @@ describe('generateSalesOrderInvoicePdf', () => {
     expect(texts).toContain('VAT (20%)');
     expect(texts).toContain(usd(360));
     expect(savedName()).toBe('sales-order.pdf');
+  });
+});
+
+describe('Phase 1B invoices regressions', () => {
+  it('renders actual document dates for quotes and sales orders', () => {
+    generateQuotePdf({
+      profile,
+      quote: { id: 'q1', title: 'Q', subtotal: 100, tax_rate: 10, tax_amount: 10, total_amount: 110, quote_date: '2024-01-20' },
+      currencyInfo: { code: 'USD' },
+    });
+    expect(textsOf()).toContain('Date: 2024-01-20');
+
+    pdf.docs.length = 0;
+    generateSalesOrderInvoicePdf({
+      profile,
+      order: { id: 'o1', title: 'O', subtotal: 100, tax_rate: 10, tax_amount: 10, total_amount: 110, order_date: '2024-02-14' },
+      currencyInfo: { code: 'USD' },
+    });
+    expect(textsOf()).toContain('Date: 2024-02-14');
+  });
+
+  it('preserves 0% tax labels instead of falling back to profile taxRate', () => {
+    generateQuotePdf({
+      profile: { ...profile, taxRate: 18 },
+      quote: { id: 'q-zero', title: 'Zero Tax Quote', subtotal: 500, tax_rate: 0, tax_amount: 0, total_amount: 500 },
+      currencyInfo: { code: 'USD' },
+    });
+    expect(textsOf()).toContain('Tax (0%)');
+
+    pdf.docs.length = 0;
+    generateSalesOrderInvoicePdf({
+      profile: { ...profile, taxRate: 18 },
+      order: { id: 'o-zero', title: 'Zero Tax Order', subtotal: 500, tax_rate: 0, tax_amount: 0, total_amount: 500 },
+      currencyInfo: { code: 'USD' },
+    });
+    expect(textsOf()).toContain('Tax (0%)');
+
+    pdf.docs.length = 0;
+    generateDealInvoicePdf({
+      profile: { ...profile, taxRate: 18 },
+      deal: { id: 'd-zero', title: 'Zero Tax Deal', value: 500, tax_rate: 0 },
+      currencyInfo: { code: 'USD' },
+    });
+    expect(textsOf()).toContain('Tax (0%)');
+  });
+
+  it('clarifies tax-inclusive unit pricing in the table header and document notes', () => {
+    generateSaleInvoicePdf({
+      profile,
+      sale: { id: 'inc1', product_name: 'Widget', quantity: 1, unit_price: 110, total_amount: 110, tax_rate: 10 },
+      currencyInfo: { code: 'USD' },
+    });
+    expect(lastTable().head).toEqual([['Description', 'Qty', 'Unit Price (incl. tax)', 'Net Amount']]);
+    expect(textsOf()).toContain('Unit price includes tax (net amount shown)');
+  });
+
+  it('adds a new page before totals when the table ends too close to the footer', () => {
+    pdf.finalY = 250;
+    generateSaleInvoicePdf({
+      profile,
+      sale: { id: 'ovf1', product_name: 'Item', quantity: 1, unit_price: 100, subtotal: 100, tax_rate: 10, tax_amount: 10, total_amount: 110 },
+      currencyInfo: { code: 'USD' },
+    });
+    const addPageCalls = lastDoc().calls.filter((call) => call.method === 'addPage');
+    expect(addPageCalls).toHaveLength(1);
+    const grandTotalCall = lastDoc().calls.find((call) => call.method === 'text' && call.args[0] === 'Grand Total');
+    expect(grandTotalCall.args[2]).toBeLessThan(60);
+  });
+
+  it('wraps long invoiceFooterNote text and lifts the footer upward to avoid clipping', () => {
+    const longNote = 'Line 1. Line 2. Line 3. Line 4. Line 5. Line 6.';
+    generateSaleInvoicePdf({
+      profile: { ...profile, invoiceFooterNote: longNote },
+      sale: { id: 'fn1', product_name: 'Item', quantity: 1, unit_price: 100, subtotal: 100, tax_rate: 0, tax_amount: 0, total_amount: 100 },
+      currencyInfo: { code: 'USD' },
+    });
+    const calls = lastDoc().calls;
+    const noteCall = calls.find((call) => call.method === 'text' && Array.isArray(call.args[0]));
+    expect(noteCall.args[0]).toEqual([longNote]);
+    expect(noteCall.args[2]).toBeLessThanOrEqual(266);
+  });
+
+  it('replaces unsupported Helvetica Unicode currency symbols with ISO codes', () => {
+    generateSaleInvoicePdf({
+      profile,
+      sale: { id: 'inr1', product_name: 'Widget', quantity: 1, unit_price: 1000, subtotal: 1000, tax_rate: 0, tax_amount: 0, total_amount: 1000 },
+      currencyInfo: { code: 'INR', locale: 'en-IN' },
+    });
+    const texts = textsOf();
+    expect(texts.some((text) => String(text).includes('INR '))).toBe(true);
+    expect(texts.some((text) => String(text).includes('₹'))).toBe(false);
+
+    pdf.docs.length = 0;
+    generateSaleInvoicePdf({
+      profile,
+      sale: { id: 'krw1', product_name: 'Widget', quantity: 1, unit_price: 10000, subtotal: 10000, tax_rate: 0, tax_amount: 0, total_amount: 10000 },
+      currencyInfo: { code: 'KRW', locale: 'ko-KR' },
+    });
+    const krwTexts = textsOf();
+    expect(krwTexts.some((text) => String(text).includes('KRW '))).toBe(true);
+    expect(krwTexts.some((text) => String(text).includes('₩'))).toBe(false);
+  });
+
+  it('exports a branded Purchase Order PDF with supplier, date, items, and totals', () => {
+    exportPurchaseOrderPdf(
+      {
+        id: 'po-abcdef1234',
+        product_name: 'Steel Rods',
+        quantity: 10,
+        unit_cost: 25,
+        total_amount: 250,
+        order_date: '2024-03-05',
+        expected_date: '2024-03-20',
+        status: 'ordered',
+        payment_status: 'pending',
+      },
+      { name: 'SteelCo', email: 'orders@steelco.test', phone: '555-0100', payment_terms: 'Net 30' },
+      profile,
+      (amount) => `₹${Number(amount).toFixed(2)}`
+    );
+    const texts = textsOf();
+    expect(texts).toContain('Purchase Order');
+    expect(texts).toContain('No: PO-PO-ABCDE');
+    expect(texts).toContain('Date: 2024-03-05');
+    expect(texts).toContain('Supplier');
+    expect(texts).toContain('SteelCo');
+    expect(texts).toContain('orders@steelco.test');
+    expect(texts).toContain('Expected: 2024-03-20');
+    expect(texts).toContain('Status: ordered');
+    expect(lastTable().body).toEqual([['Steel Rods', '10', 'INR 25.00', 'INR 250.00']]);
+    expect(savedName()).toBe('po-po-abcde.pdf');
   });
 });

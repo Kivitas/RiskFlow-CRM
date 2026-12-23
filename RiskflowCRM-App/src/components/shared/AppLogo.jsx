@@ -3,7 +3,7 @@ import { cn } from '@/lib/utils';
 
 export default function AppLogo({ src, alt = 'RiskFlow CRM', className = '', imageClassName = '' }) {
   return (
-    <div className={cn('overflow-hidden bg-slate-950 shadow-sm ring-1 ring-white/10', className)}>
+    <div className={cn('overflow-hidden bg-card shadow-sm ring-1 ring-border/70', className)}>
       <img
         src={src || '/riskflow-logo.png'}
         alt={alt}

@@ -61,7 +61,7 @@ export function ConfirmProvider({ children }) {
           }
         }}
       >
-        <AlertDialogContent className="rounded-2xl border-slate-200">
+        <AlertDialogContent className="rounded-2xl border-border bg-card text-card-foreground">
           <AlertDialogHeader>
             <AlertDialogTitle>{state.title}</AlertDialogTitle>
             {state.description ? <AlertDialogDescription>{state.description}</AlertDialogDescription> : null}

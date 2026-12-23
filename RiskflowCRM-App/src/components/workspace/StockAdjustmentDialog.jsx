@@ -5,30 +5,42 @@ import { Input } from '@/components/ui/input';
 import { Label, FieldError } from '@/components/ui/label';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Textarea } from '@/components/ui/textarea';
+import { cn } from '@/lib/utils';
 
-const initialForm = {
+const createInitialForm = () => ({
   product_id: '',
-  quantity: 0,
+  quantity: '',
   reason: 'count_correction',
   notes: '',
   adjustment_date: new Date().toISOString().slice(0, 10),
-};
+});
 
-export default function StockAdjustmentDialog({ open, onOpenChange, products, onSave, isSaving = false }) {
-  const [form, setForm] = useState(initialForm);
+export default function StockAdjustmentDialog({ open, onOpenChange, products = [], onSave, isSaving = false }) {
+  const [form, setForm] = useState(createInitialForm);
   const baseId = useId();
   const fid = (name) => `${baseId}-${name}`;
   const [errors, setErrors] = useState({});
 
   useEffect(() => {
     if (open) {
-      setForm(initialForm);
+      setForm(createInitialForm());
+      setErrors({});
     }
   }, [open]);
 
-  useEffect(() => {
-    setErrors({});
-  }, [form]);
+  const clearError = (name) => {
+    setErrors((prev) => {
+      if (!prev[name]) return prev;
+      const next = { ...prev };
+      delete next[name];
+      return next;
+    });
+  };
+
+  const setField = (name, value) => {
+    setForm((prev) => ({ ...prev, [name]: value }));
+    clearError(name);
+  };
 
   const flagInvalid = (name, missing) => (event) => {
     event.preventDefault();
@@ -42,28 +54,47 @@ export default function StockAdjustmentDialog({ open, onOpenChange, products, on
   });
   const errorFor = (name) => <FieldError id={fid(`${name}-error`)}>{errors[name]}</FieldError>;
 
+  const selectedProduct = products.find((item) => item.id === form.product_id);
+  const parsedQty = Number(form.quantity);
+  const hasValidQty = form.quantity !== '' && Number.isFinite(parsedQty) && Number.isInteger(parsedQty) && parsedQty !== 0;
+  const projectedStock = selectedProduct && Number.isFinite(parsedQty)
+    ? Number(selectedProduct.stock_quantity || 0) + parsedQty
+    : null;
+
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="max-w-xl max-h-[90vh] overflow-y-auto">
         <DialogHeader>
           <DialogTitle>Stock Adjustment</DialogTitle>
-          <DialogDescription>Fields marked * are required.</DialogDescription>
+          <DialogDescription>Fields marked * are required. Use negative values to deduct stock.</DialogDescription>
         </DialogHeader>
         <form
           onSubmit={(event) => {
             event.preventDefault();
-            const quantity = Number(form.quantity || 0);
-            if (!quantity) {
-              setErrors((prev) => ({ ...prev, quantity: 'Enter a non-zero quantity change.' }));
+            const nextErrors = {};
+            if (!form.product_id) {
+              nextErrors.product_id = 'Select a product to adjust.';
+            }
+            if (!hasValidQty) {
+              nextErrors.quantity = 'Enter a non-zero whole number change.';
+            } else if (projectedStock !== null && projectedStock < 0) {
+              nextErrors.quantity = `Adjustment cannot reduce stock below 0 (current: ${selectedProduct.stock_quantity}).`;
+            }
+            if (Object.keys(nextErrors).length > 0) {
+              setErrors(nextErrors);
               return;
             }
-            onSave({ ...form, quantity });
+            onSave({
+              ...form,
+              quantity: parsedQty,
+              notes: String(form.notes || '').trim(),
+            });
           }}
           className="space-y-4"
         >
           <div>
             <Label htmlFor={fid('product_id')}>Product *</Label>
-            <Select value={form.product_id} onValueChange={(value) => setForm({ ...form, product_id: value })}>
+            <Select value={form.product_id} onValueChange={(value) => setField('product_id', value)}>
               <SelectTrigger {...fieldProps('product_id')} aria-required="true"><SelectValue placeholder="Select product" /></SelectTrigger>
               <SelectContent>
                 {products.map((product) => (
@@ -73,23 +104,37 @@ export default function StockAdjustmentDialog({ open, onOpenChange, products, on
                 ))}
               </SelectContent>
             </Select>
-            {!form.product_id && (
-              <p className="mt-1 text-xs text-muted-foreground">Select a product to adjust its stock.</p>
-            )}
+            {errorFor('product_id')}
           </div>
           <div className="grid md:grid-cols-2 gap-4">
             <div>
               <Label htmlFor={fid('quantity')}>Quantity Change *</Label>
-              <Input {...fieldProps('quantity')} aria-required="true" type="number" step="1" inputMode="numeric" value={form.quantity} onChange={(event) => setForm({ ...form, quantity: event.target.value })} onInvalid={flagInvalid('quantity', 'Quantity change is required.')} required />
+              <Input
+                {...fieldProps('quantity')}
+                aria-required="true"
+                type="number"
+                step="1"
+                inputMode="numeric"
+                value={form.quantity}
+                onChange={(event) => setField('quantity', event.target.value)}
+                onInvalid={flagInvalid('quantity', 'Quantity change is required.')}
+                placeholder="e.g. +10 or -3"
+                required
+              />
               {errorFor('quantity')}
             </div>
             <div>
               <Label htmlFor={fid('adjustment_date')}>Date</Label>
-              <Input {...fieldProps('adjustment_date')} type="date" value={form.adjustment_date} onChange={(event) => setForm({ ...form, adjustment_date: event.target.value })} />
+              <Input
+                {...fieldProps('adjustment_date')}
+                type="date"
+                value={form.adjustment_date}
+                onChange={(event) => setField('adjustment_date', event.target.value)}
+              />
             </div>
             <div className="md:col-span-2">
               <Label htmlFor={fid('reason')}>Reason</Label>
-              <Select value={form.reason} onValueChange={(value) => setForm({ ...form, reason: value })}>
+              <Select value={form.reason} onValueChange={(value) => setField('reason', value)}>
                 <SelectTrigger {...fieldProps('reason')}><SelectValue /></SelectTrigger>
                 <SelectContent>
                   <SelectItem value="count_correction">Count Correction</SelectItem>
@@ -100,9 +145,29 @@ export default function StockAdjustmentDialog({ open, onOpenChange, products, on
               </Select>
             </div>
           </div>
+
+          {selectedProduct && projectedStock !== null && form.quantity !== '' && (
+            <div className={cn(
+              'rounded-xl border px-4 py-3 text-sm flex items-center justify-between',
+              projectedStock < 0
+                ? 'border-destructive/30 bg-destructive/10 text-destructive'
+                : 'border-border bg-muted/30 text-card-foreground'
+            )}>
+              <span>Projected Stock ({selectedProduct.name})</span>
+              <span className="font-semibold">
+                {selectedProduct.stock_quantity} → {projectedStock}
+              </span>
+            </div>
+          )}
+
           <div>
             <Label htmlFor={fid('notes')}>Notes</Label>
-            <Textarea {...fieldProps('notes')} rows={3} value={form.notes} onChange={(event) => setForm({ ...form, notes: event.target.value })} />
+            <Textarea
+              {...fieldProps('notes')}
+              rows={3}
+              value={form.notes}
+              onChange={(event) => setField('notes', event.target.value)}
+            />
           </div>
           <DialogFooter>
             <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>Cancel</Button>

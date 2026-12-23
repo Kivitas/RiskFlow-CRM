@@ -1,5 +1,5 @@
-import React, { useMemo } from 'react';
-import { useQuery } from '@tanstack/react-query';
+import React, { useId, useMemo, useState } from 'react';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   Area,
   AreaChart,
@@ -12,29 +12,34 @@ import {
   YAxis,
 } from 'recharts';
 import {
+  differenceInCalendarDays,
+  eachMonthOfInterval,
   endOfDay,
   endOfMonth,
   format,
-  isAfter,
-  isBefore,
-  parseISO,
   startOfDay,
   startOfMonth,
+  startOfYear,
   subDays,
   subMonths,
+  subYears,
 } from 'date-fns';
 import {
-  ArrowUpRight,
+  Activity as ActivityIcon,
+  AlertCircle,
   BadgeDollarSign,
   Boxes,
   Building2,
   CalendarDays,
   ClipboardCheck,
   FilePlus2,
+  Handshake,
   PackagePlus,
   ReceiptText,
   RefreshCw,
+  ShieldAlert,
   ShoppingCart,
+  Sparkles,
   TrendingUp,
   UserPlus,
   Users,
@@ -45,37 +50,77 @@ import { crmClient } from '@/api/crmClient';
 import { useAuth } from '@/lib/AuthContext';
 import { useBusiness } from '@/lib/BusinessContext';
 import { SUPPORTED_CURRENCIES, useCurrency } from '@/lib/CurrencyContext';
+import { isWithinDateRange, safeFormatDate } from '@/lib/dateUtils';
+import PageHeader from '@/components/shared/PageHeader';
+import EmptyState from '@/components/shared/EmptyState';
 import { Button } from '@/components/ui/button';
 import { Skeleton } from '@/components/ui/skeleton';
+import { toast } from '@/components/ui/use-toast';
 import { cn } from '@/lib/utils';
 
-const CHART_COLORS = {
-  blue: '#2563eb',
-  green: '#16a34a',
-  amber: '#f59e0b',
-  cyan: '#0891b2',
-  purple: '#7c3aed',
-  red: '#ef4444',
+const DATE_RANGES = [
+  { key: '30D', shortLabel: '30D', label: 'Last 30 Days', comparisonLabel: 'previous 30 days' },
+  { key: '90D', shortLabel: '90D', label: 'Last 90 Days', comparisonLabel: 'previous 90 days' },
+  { key: '6M', shortLabel: '6M', label: 'Last 6 Months', comparisonLabel: 'previous 6 months' },
+  { key: 'YTD', shortLabel: 'YTD', label: 'Year to Date', comparisonLabel: 'same period last year' },
+];
+
+const CHART_PALETTE = {
+  primary: 'hsl(var(--chart-1))',
+  success: 'hsl(var(--chart-2))',
+  warning: 'hsl(var(--chart-3))',
+  info: 'hsl(var(--chart-4))',
+  destructive: 'hsl(var(--chart-5))',
+  border: 'hsl(var(--border))',
+  muted: 'hsl(var(--muted-foreground))',
 };
 
-const safeDate = (value) => {
-  if (!value) {
-    return null;
-  }
-  try {
-    return parseISO(value);
-  } catch {
-    return null;
-  }
+const TONE_STYLES = {
+  primary: {
+    iconWrap: 'bg-primary/10 text-primary',
+    text: 'text-primary',
+    badge: 'bg-primary/10 text-primary border-primary/20',
+    panel: 'border-primary/20 bg-primary/5',
+    dot: 'bg-primary',
+  },
+  success: {
+    iconWrap: 'bg-success/10 text-success',
+    text: 'text-success',
+    badge: 'bg-success/10 text-success border-success/20',
+    panel: 'border-success/20 bg-success/5',
+    dot: 'bg-success',
+  },
+  warning: {
+    iconWrap: 'bg-warning/10 text-warning',
+    text: 'text-warning',
+    badge: 'bg-warning/10 text-warning border-warning/20',
+    panel: 'border-warning/25 bg-warning/5',
+    dot: 'bg-warning',
+  },
+  info: {
+    iconWrap: 'bg-info/10 text-info',
+    text: 'text-info',
+    badge: 'bg-info/10 text-info border-info/20',
+    panel: 'border-info/20 bg-info/5',
+    dot: 'bg-info',
+  },
+  destructive: {
+    iconWrap: 'bg-destructive/10 text-destructive',
+    text: 'text-destructive',
+    badge: 'bg-destructive/10 text-destructive border-destructive/20',
+    panel: 'border-destructive/25 bg-destructive/5',
+    dot: 'bg-destructive',
+  },
+  neutral: {
+    iconWrap: 'bg-muted text-muted-foreground',
+    text: 'text-muted-foreground',
+    badge: 'bg-muted text-muted-foreground border-border',
+    panel: 'border-border bg-muted/40',
+    dot: 'bg-muted-foreground',
+  },
 };
 
-const isWithinRange = (value, start, end) => {
-  const date = safeDate(value);
-  if (!date) {
-    return false;
-  }
-  return !isBefore(date, start) && !isAfter(date, end);
-};
+const ACTIVITY_DOT_TONES = ['primary', 'success', 'info', 'warning', 'destructive'];
 
 // Non-numeric values (including NaN from text like "abc") count as 0 so totals never become NaN.
 const toNumber = (value) => {
@@ -87,91 +132,305 @@ const sumBy = (items, picker) => items.reduce((sum, item) => sum + toNumber(pick
 
 const trendMeta = (current, previous) => {
   if (!previous) {
-    return { value: current > 0 ? 100 : 0, positive: current >= 0 };
+    if (current === 0) {
+      return { value: 0, positive: true, hasBaseline: true };
+    }
+    return { value: null, positive: current >= 0, hasBaseline: false };
   }
   const delta = ((current - previous) / Math.abs(previous)) * 100;
   if (!Number.isFinite(delta)) {
-    return { value: 0, positive: true };
+    return { value: null, positive: true, hasBaseline: false };
   }
-  return { value: Math.abs(delta), positive: delta >= 0 };
+  return { value: Math.abs(delta), positive: delta >= 0, hasBaseline: true };
 };
 
-function MiniSparkline({ data, color }) {
+const formatTrendPill = (trend) => {
+  if (!trend.hasBaseline || trend.value === null) {
+    return 'New';
+  }
+  const sign = trend.positive ? '+' : '-';
+  return `${sign}${trend.value.toFixed(1)}%`;
+};
+
+function buildDateWindow(rangeKey, now) {
+  const end = endOfDay(now);
+
+  if (rangeKey === '30D') {
+    const start = startOfDay(subDays(now, 29));
+    const prevStart = startOfDay(subDays(now, 59));
+    const prevEnd = endOfDay(subDays(now, 30));
+    const buckets = Array.from({ length: 6 }, (_, index) => {
+      const bucketStart = startOfDay(subDays(now, (5 - index) * 5 + 4));
+      const bucketEnd = index === 5 ? end : endOfDay(subDays(now, (5 - index) * 5));
+      return {
+        label: format(bucketEnd, 'MMM d'),
+        start: bucketStart,
+        end: bucketEnd,
+      };
+    });
+    return { start, end, prevStart, prevEnd, buckets };
+  }
+
+  if (rangeKey === '90D') {
+    const start = startOfDay(subDays(now, 89));
+    const prevStart = startOfDay(subDays(now, 179));
+    const prevEnd = endOfDay(subDays(now, 90));
+    const buckets = Array.from({ length: 6 }, (_, index) => {
+      const bucketStart = startOfDay(subDays(now, (5 - index) * 15 + 14));
+      const bucketEnd = index === 5 ? end : endOfDay(subDays(now, (5 - index) * 15));
+      return {
+        label: format(bucketEnd, 'MMM d'),
+        start: bucketStart,
+        end: bucketEnd,
+      };
+    });
+    return { start, end, prevStart, prevEnd, buckets };
+  }
+
+  if (rangeKey === 'YTD') {
+    const start = startOfYear(now);
+    const prevStart = subYears(start, 1);
+    const prevEnd = subYears(end, 1);
+    const months = eachMonthOfInterval({ start, end: now });
+    const buckets = months.map((month, index) => ({
+      label: format(month, 'MMM'),
+      start: startOfMonth(month),
+      end: index === months.length - 1 ? end : endOfMonth(month),
+    }));
+    return { start, end, prevStart, prevEnd, buckets };
+  }
+
+  // Default: 6M
+  const start = startOfMonth(subMonths(now, 5));
+  const spanDays = Math.max(differenceInCalendarDays(end, start), 1);
+  const prevEnd = endOfDay(subDays(start, 1));
+  const prevStart = startOfDay(subDays(prevEnd, spanDays));
+  const buckets = Array.from({ length: 6 }, (_, index) => {
+    const month = subMonths(now, 5 - index);
+    return {
+      label: format(month, 'MMM'),
+      start: startOfMonth(month),
+      end: index === 5 ? end : endOfMonth(month),
+    };
+  });
+  return { start, end, prevStart, prevEnd, buckets };
+}
+
+function DashboardTooltip({ active, payload, label, valueFormatter }) {
+  if (!active || !payload?.length) {
+    return null;
+  }
+
+  return (
+    <div className="rounded-xl border border-border bg-popover px-3.5 py-2.5 text-xs text-popover-foreground shadow-lg">
+      {label ? <p className="mb-1.5 font-semibold text-foreground">{label}</p> : null}
+      <div className="space-y-1">
+        {payload.map((entry) => (
+          <div key={entry.dataKey || entry.name} className="flex items-center justify-between gap-4">
+            <span className="flex items-center gap-1.5 text-muted-foreground">
+              <span
+                className="h-2 w-2 rounded-full"
+                style={{ backgroundColor: entry.color || entry.fill }}
+              />
+              {entry.name}
+            </span>
+            <span className="font-semibold tabular-nums text-popover-foreground">
+              {valueFormatter ? valueFormatter(entry.value, entry.dataKey) : toNumber(entry.value).toLocaleString()}
+            </span>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function MiniSparkline({ data, color, label }) {
+  const gradientId = useId();
+
   if (!data.length) {
-    return <div className="h-12 w-full rounded-2xl bg-slate-50" />;
+    return <div className="h-12 w-full rounded-xl bg-muted/60" />;
   }
 
   const max = Math.max(...data, 1);
   const min = Math.min(...data, 0);
   const range = max - min || 1;
-  const points = data
-    .map((value, index) => {
-      const x = (index / Math.max(data.length - 1, 1)) * 100;
-      const y = 100 - ((value - min) / range) * 100;
-      return `${x},${y}`;
-    })
-    .join(' ');
+  const coords = data.map((value, index) => {
+    const x = data.length === 1 ? 50 : (index / (data.length - 1)) * 100;
+    const y = 94 - ((value - min) / range) * 82;
+    return { x, y };
+  });
+  const polylinePoints = coords.map((point) => `${point.x},${point.y}`).join(' ');
+  const areaPoints = `0,100 ${polylinePoints} 100,100`;
 
   return (
     <svg
       viewBox="0 0 100 100"
+      preserveAspectRatio="none"
       role="img"
-      aria-label={`Trend over six months, latest value ${data[data.length - 1]}`}
+      aria-label={label}
       className="h-12 w-full overflow-visible"
     >
       <defs>
-        <linearGradient id={`spark-${color.replace('#', '')}`} x1="0" y1="0" x2="0" y2="1">
-          <stop offset="0%" stopColor={color} stopOpacity="0.18" />
+        <linearGradient id={gradientId} x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stopColor={color} stopOpacity="0.24" />
           <stop offset="100%" stopColor={color} stopOpacity="0" />
         </linearGradient>
       </defs>
+      {coords.length > 1 ? <polygon points={areaPoints} fill={`url(#${gradientId})`} /> : null}
       <polyline
         fill="none"
         stroke={color}
-        strokeWidth="4"
+        strokeWidth="3.5"
         strokeLinecap="round"
         strokeLinejoin="round"
-        points={points}
+        points={polylinePoints}
       />
     </svg>
   );
 }
 
-function HeaderControl({ children, className = '', onClick, disabled = false, ...rest }) {
+function HeroMetric({ icon: Icon, label, value, trend, spark, strokeColor, tone, sparkLabel }) {
+  const styles = TONE_STYLES[tone] || TONE_STYLES.primary;
   return (
-    <button
-      type="button"
-      onClick={onClick}
-      disabled={disabled}
-      {...rest}
-      className={cn(
-        'inline-flex h-11 items-center gap-2 rounded-xl border border-slate-200 bg-white px-4 text-sm font-medium text-slate-700 shadow-sm transition-colors hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-60',
-        className
-      )}
-    >
-      {children}
-    </button>
-  );
-}
-
-function HeroMetric({ icon: Icon, label, value, trend, trendPositive, spark, color }) {
-  return (
-    <div className="grid grid-cols-[44px_1fr] items-center gap-4 border-b border-slate-100 py-3 last:border-b-0 sm:grid-cols-[44px_1fr_140px]">
-      <div className="flex h-11 w-11 items-center justify-center rounded-2xl" style={{ backgroundColor: `${color}18` }}>
-        <Icon className="h-5 w-5" style={{ color }} />
+    <div className="grid grid-cols-[40px_minmax(0,1fr)] items-center gap-3 border-b border-border/70 py-3.5 first:pt-1 last:border-b-0 last:pb-1 sm:grid-cols-[40px_minmax(0,1fr)_88px] 2xl:grid-cols-[42px_minmax(0,1fr)_116px]">
+      <div className={cn('flex h-10 w-10 items-center justify-center rounded-xl', styles.iconWrap)}>
+        <Icon className="h-5 w-5" aria-hidden="true" />
       </div>
-      <div>
-        <p className="text-xs font-medium text-slate-500">{label}</p>
-        <div className="mt-1 flex items-end gap-2">
-          <p className="text-[1.65rem] font-semibold tracking-tight text-slate-950">{value}</p>
-          <span className={cn('mb-1 text-sm font-semibold', trendPositive ? 'text-emerald-600' : 'text-red-500')}>
-            {trendPositive ? '+' : '-'} {trend.toFixed(1)}%
+      <div className="min-w-0">
+        <p className="truncate text-xs font-medium text-muted-foreground">{label}</p>
+        <div className="mt-0.5 flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+          <p className="whitespace-nowrap text-xl font-semibold tabular-nums tracking-tight text-foreground xl:text-2xl">{value}</p>
+          <span
+            className={cn(
+              'text-xs font-semibold tabular-nums',
+              trend.positive ? 'text-success' : 'text-destructive'
+            )}
+          >
+            {formatTrendPill(trend)}
           </span>
         </div>
       </div>
       <div className="col-span-2 sm:col-span-1">
-        <MiniSparkline data={spark} color={color} />
+        <MiniSparkline data={spark} color={strokeColor} label={sparkLabel} />
       </div>
+    </div>
+  );
+}
+
+function MetricCard({ icon: Icon, label, value, detail, foot, tone, badgeText, badgeTone }) {
+  const styles = TONE_STYLES[tone] || TONE_STYLES.primary;
+  const resolvedBadgeStyles = TONE_STYLES[badgeTone] || TONE_STYLES.neutral;
+
+  return (
+    <div className="min-w-0 rounded-2xl border border-border bg-card p-4 shadow-sm transition-colors hover:border-border/80 sm:p-5">
+      <div className="flex items-start justify-between gap-2">
+        <div className={cn('flex h-10 w-10 shrink-0 items-center justify-center rounded-xl', styles.iconWrap)}>
+          <Icon className="h-5 w-5" aria-hidden="true" />
+        </div>
+        {badgeText ? (
+          <span
+            className={cn(
+              'shrink-0 rounded-full border px-2 py-0.5 text-[11px] font-semibold tabular-nums',
+              resolvedBadgeStyles.badge
+            )}
+          >
+            {badgeText}
+          </span>
+        ) : null}
+      </div>
+      <p className="mt-4 truncate text-xs font-medium text-muted-foreground sm:text-sm">{label}</p>
+      <p className="mt-1.5 truncate text-xl font-semibold tabular-nums tracking-tight text-card-foreground sm:text-2xl">
+        {value}
+      </p>
+      <p className="mt-1.5 truncate text-xs text-muted-foreground">{detail}</p>
+      <p className={cn('mt-3 truncate text-xs font-medium', styles.text)}>{foot}</p>
+    </div>
+  );
+}
+
+function ActionButton({ icon: Icon, label, tone, onClick }) {
+  const styles = TONE_STYLES[tone] || TONE_STYLES.primary;
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      className="flex min-w-0 items-center gap-3 rounded-xl border border-border bg-card px-3.5 py-3 text-left text-sm font-medium text-card-foreground shadow-sm transition-all hover:-translate-y-0.5 hover:border-primary/40 hover:bg-accent/50"
+    >
+      <div className={cn('flex h-9 w-9 shrink-0 items-center justify-center rounded-lg', styles.iconWrap)}>
+        <Icon className="h-4 w-4" aria-hidden="true" />
+      </div>
+      <span className="truncate">{label}</span>
+    </button>
+  );
+}
+
+function PanelCard({ title, subtitle, right, children, className = '' }) {
+  return (
+    <div className={cn('min-w-0 rounded-2xl border border-border bg-card p-5 shadow-sm', className)}>
+      <div className="mb-4 flex flex-wrap items-start justify-between gap-3">
+        <div className="min-w-0">
+          <h3 className="text-base font-semibold text-card-foreground">{title}</h3>
+          {subtitle ? <p className="mt-0.5 text-xs text-muted-foreground sm:text-sm">{subtitle}</p> : null}
+        </div>
+        {right}
+      </div>
+      {children}
+    </div>
+  );
+}
+
+function ActivityItem({ title, note, time, tone }) {
+  const styles = TONE_STYLES[tone] || TONE_STYLES.primary;
+  return (
+    <div className="flex items-start gap-3 rounded-xl border border-border/70 bg-muted/40 px-3 py-2.5">
+      <div className={cn('mt-1.5 h-2 w-2 shrink-0 rounded-full', styles.dot)} />
+      <div className="min-w-0 flex-1">
+        <p className="truncate text-sm font-medium text-card-foreground">{title}</p>
+        <p className="mt-0.5 truncate text-xs text-muted-foreground">{note}</p>
+      </div>
+      <span className="shrink-0 text-[11px] font-medium tabular-nums text-muted-foreground">{time}</span>
+    </div>
+  );
+}
+
+function SnapshotItem({ label, value, note, tone }) {
+  const styles = TONE_STYLES[tone] || TONE_STYLES.neutral;
+  return (
+    <div className={cn('rounded-xl border px-3.5 py-3', styles.panel)}>
+      <div className="flex items-center justify-between gap-3">
+        <div className="min-w-0">
+          <p className="truncate text-sm font-semibold text-card-foreground">{label}</p>
+          <p className="mt-0.5 truncate text-xs text-muted-foreground">{note}</p>
+        </div>
+        <span className={cn('shrink-0 text-lg font-semibold tabular-nums', styles.text)}>{value}</span>
+      </div>
+    </div>
+  );
+}
+
+function FxRateCard({ code, symbol, value, selected }) {
+  return (
+    <div
+      className={cn(
+        'rounded-xl border px-3.5 py-3 transition-colors',
+        selected ? 'border-primary/40 bg-primary/10' : 'border-border bg-muted/30'
+      )}
+    >
+      <div className="flex items-center gap-2.5">
+        <div
+          className={cn(
+            'flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-xs font-semibold',
+            selected ? 'bg-primary text-primary-foreground' : 'bg-muted text-foreground'
+          )}
+        >
+          {symbol}
+        </div>
+        <div className="min-w-0">
+          <p className="truncate text-sm font-semibold text-card-foreground">{code}</p>
+          <p className="text-[11px] text-muted-foreground">vs USD</p>
+        </div>
+      </div>
+      <p className="mt-2.5 truncate text-lg font-semibold tabular-nums text-card-foreground">{value}</p>
     </div>
   );
 }
@@ -181,135 +440,38 @@ function DashboardSkeleton() {
     <div className="space-y-6" aria-busy="true" aria-live="polite">
       <span className="sr-only">Loading dashboard</span>
       <section className="flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between">
-        <div className="space-y-3">
-          <Skeleton className="h-9 w-48 rounded-xl" />
-          <Skeleton className="h-4 w-72 rounded-lg" />
+        <div className="space-y-2.5">
+          <Skeleton className="h-8 w-44 rounded-lg" />
+          <Skeleton className="h-4 w-72 rounded-md" />
         </div>
-        <div className="flex flex-wrap gap-3">
-          <Skeleton className="h-11 w-36 rounded-xl" />
-          <Skeleton className="h-11 w-28 rounded-xl" />
-          <Skeleton className="h-11 w-11 rounded-xl" />
+        <div className="flex flex-wrap gap-2.5">
+          <Skeleton className="h-10 w-52 rounded-lg" />
+          <Skeleton className="h-10 w-44 rounded-lg" />
+          <Skeleton className="h-10 w-10 rounded-lg" />
         </div>
       </section>
       <section className="grid gap-5 xl:grid-cols-[1.45fr_0.9fr]">
-        <Skeleton className="h-64 rounded-[32px]" />
-        <Skeleton className="h-64 rounded-[32px]" />
+        <Skeleton className="h-64 rounded-2xl" />
+        <Skeleton className="h-64 rounded-2xl" />
       </section>
-      <section className="grid gap-4 sm:grid-cols-2 xl:grid-cols-6">
+      <section className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-6">
         {Array.from({ length: 6 }, (_, index) => (
-          <Skeleton key={index} className="h-48 rounded-[26px]" />
+          <Skeleton key={index} className="h-44 rounded-2xl" />
         ))}
       </section>
+      <Skeleton className="h-32 rounded-2xl" />
       <section className="grid gap-5 xl:grid-cols-[1.1fr_1fr_0.8fr]">
-        <Skeleton className="h-[340px] rounded-[28px]" />
-        <Skeleton className="h-[340px] rounded-[28px]" />
-        <Skeleton className="h-[340px] rounded-[28px]" />
+        <Skeleton className="h-[340px] rounded-2xl" />
+        <Skeleton className="h-[340px] rounded-2xl" />
+        <Skeleton className="h-[340px] rounded-2xl" />
       </section>
-    </div>
-  );
-}
-
-function MetricCard({ icon: Icon, label, value, detail, foot, color, trend, trendPositive }) {
-  return (
-    <div className="rounded-[26px] border border-slate-200 bg-white p-5 shadow-[0_16px_40px_-34px_rgba(15,23,42,0.35)]">
-      <div className="flex items-start justify-between gap-3">
-        <div className="flex h-12 w-12 items-center justify-center rounded-2xl" style={{ backgroundColor: `${color}16` }}>
-          <Icon className="h-5 w-5" style={{ color }} />
-        </div>
-        <div className={cn('rounded-full px-2.5 py-1 text-xs font-semibold', trendPositive ? 'bg-emerald-50 text-emerald-600' : 'bg-rose-50 text-rose-500')}>
-          {trendPositive ? '+' : '-'} {trend.toFixed(1)}%
-        </div>
-      </div>
-      <p className="mt-4 text-sm font-medium text-slate-500">{label}</p>
-      <p className="mt-2 text-[2rem] font-semibold tracking-tight text-slate-950">{value}</p>
-      <p className="mt-2 text-sm text-slate-500">{detail}</p>
-      <p className="mt-4 text-sm font-medium" style={{ color }}>{foot}</p>
-    </div>
-  );
-}
-
-function ActionButton({ icon: Icon, label, color, onClick }) {
-  return (
-    <button
-      type="button"
-      onClick={onClick}
-      className="flex items-center gap-3 rounded-2xl border border-slate-200 bg-white px-4 py-3 text-sm font-medium text-slate-700 transition-all hover:-translate-y-0.5 hover:border-slate-300 hover:shadow-sm"
-    >
-      <div className="flex h-10 w-10 items-center justify-center rounded-xl" style={{ backgroundColor: `${color}14` }}>
-        <Icon className="h-5 w-5" style={{ color }} />
-      </div>
-      <span>{label}</span>
-    </button>
-  );
-}
-
-function PanelCard({ title, subtitle, right, children }) {
-  return (
-    <div className="rounded-[28px] border border-slate-200 bg-white p-5 shadow-[0_18px_40px_-34px_rgba(15,23,42,0.35)]">
-      <div className="mb-4 flex items-start justify-between gap-4">
-        <div>
-          <h3 className="text-base font-semibold text-slate-950">{title}</h3>
-          {subtitle ? <p className="mt-1 text-sm text-slate-500">{subtitle}</p> : null}
-        </div>
-        {right}
-      </div>
-      {children}
-    </div>
-  );
-}
-
-function ActivityItem({ title, note, time, color }) {
-  return (
-    <div className="flex items-start gap-3 rounded-2xl border border-slate-100 bg-slate-50/70 px-3 py-3">
-      <div className="mt-0.5 h-2.5 w-2.5 rounded-full" style={{ backgroundColor: color }} />
-      <div className="min-w-0 flex-1">
-        <p className="text-sm font-medium text-slate-900">{title}</p>
-        <p className="mt-1 truncate text-xs text-slate-500">{note}</p>
-      </div>
-      <span className="text-xs font-medium text-slate-400">{time}</span>
-    </div>
-  );
-}
-
-function SnapshotItem({ label, value, note, color }) {
-  return (
-    <div className="rounded-2xl border px-4 py-3" style={{ borderColor: `${color}30`, backgroundColor: `${color}08` }}>
-      <div className="flex items-start justify-between gap-3">
-        <div>
-          <p className="text-sm font-semibold text-slate-900">{label}</p>
-          <p className="mt-1 text-xs text-slate-500">{note}</p>
-        </div>
-        <span className="text-lg font-semibold" style={{ color }}>{value}</span>
-      </div>
-    </div>
-  );
-}
-
-function FxRateCard({ code, symbol, value, selected }) {
-  return (
-    <div className={cn(
-      'rounded-2xl border px-4 py-3 shadow-sm',
-      selected ? 'border-blue-200 bg-blue-50' : 'border-slate-200 bg-white'
-    )}>
-      <div className="flex items-center gap-2">
-        <div className={cn(
-          'flex h-8 w-8 items-center justify-center rounded-full text-sm font-semibold',
-          selected ? 'bg-blue-100 text-blue-700' : 'bg-slate-100 text-slate-700'
-        )}>
-          {symbol}
-        </div>
-        <div>
-          <p className="text-sm font-semibold text-slate-900">{code}</p>
-          <p className="text-xs text-slate-500">vs USD</p>
-        </div>
-      </div>
-      <p className="mt-3 text-xl font-semibold text-slate-950">{value}</p>
     </div>
   );
 }
 
 export default function Dashboard() {
   const navigate = useNavigate();
+  const queryClient = useQueryClient();
   const { user } = useAuth();
   const { profile } = useBusiness();
   const {
@@ -325,6 +487,9 @@ export default function Dashboard() {
     formatConvertedMoney,
   } = useCurrency();
 
+  const [dateRange, setDateRange] = useState('30D');
+  const [isSeeding, setIsSeeding] = useState(false);
+
   const contactsQuery = useQuery({ queryKey: ['contacts'], queryFn: () => crmClient.entities.Contact.list() });
   const dealsQuery = useQuery({ queryKey: ['deals'], queryFn: () => crmClient.entities.Deal.list() });
   const risksQuery = useQuery({ queryKey: ['risks'], queryFn: () => crmClient.entities.RiskAssessment.list() });
@@ -338,6 +503,22 @@ export default function Dashboard() {
   const salesOrdersQuery = useQuery({ queryKey: ['sales-orders'], queryFn: () => crmClient.salesOrders.list('-order_date', 100) });
   const paymentsQuery = useQuery({ queryKey: ['payments'], queryFn: () => crmClient.payments.list('-payment_date', 100) });
   const approvalsQuery = useQuery({ queryKey: ['approvals'], queryFn: () => crmClient.approvals.list('-created_date', 50) });
+
+  const allQueries = [
+    contactsQuery,
+    dealsQuery,
+    risksQuery,
+    activitiesQuery,
+    onboardingQuery,
+    productsQuery,
+    salesQuery,
+    purchaseOrdersQuery,
+    expensesQuery,
+    quotesQuery,
+    salesOrdersQuery,
+    paymentsQuery,
+    approvalsQuery,
+  ];
 
   const contacts = contactsQuery.data ?? [];
   const deals = dealsQuery.data ?? [];
@@ -353,319 +534,590 @@ export default function Dashboard() {
   const payments = paymentsQuery.data ?? [];
   const approvals = approvalsQuery.data ?? [];
 
-  // Skeletons stay up until the primary datasets have loaded, so the page never flashes zeros.
   const primaryLoading = [contactsQuery, dealsQuery, salesQuery, expensesQuery, productsQuery].some(
     (query) => query.isPending
   );
+  const failedQueries = allQueries.filter((query) => query.isError);
+  const hasError = failedQueries.length > 0;
 
-  const now = new Date();
-  // Whole calendar days in local time: last 30 days is today plus the 29 before it, and the
-  // previous 30 days end at the close of the day before that. Keeping the time of day here
-  // would drop records from the first and last day of each window.
-  const last30Start = startOfDay(subDays(now, 29));
-  const prev30Start = startOfDay(subDays(now, 59));
-  const prev30End = endOfDay(subDays(now, 30));
-  const completedSales = sales.filter((sale) => sale.payment_status !== 'refunded');
-  const customers = contacts.filter((contact) => contact.status === 'customer').length;
-  const activeDeals = deals.filter((deal) => !['closed_won', 'closed_lost'].includes(deal.stage));
-  const wonDeals = deals.filter((deal) => deal.stage === 'closed_won');
-  const activeOnboarding = onboarding.filter((item) => item.onboarding_stage !== 'completed').length;
-  const openApprovals = approvals.filter((approval) => approval.status === 'pending').length;
-  const criticalRisks = risks.filter((risk) => ['critical', 'high'].includes(risk.severity)).length;
-  const lowStockCount = products.filter((product) => product.status === 'active' && Number(product.stock_quantity || 0) <= Number(product.reorder_level || 0)).length;
-  const outOfStock = products.filter((product) => product.status === 'active' && Number(product.stock_quantity || 0) === 0).length;
-  const inventoryValue = sumBy(products, (product) => product.inventory_value);
-  const pipelineValue = sumBy(activeDeals, (deal) => deal.value);
-  const wonRevenue = sumBy(wonDeals, (deal) => deal.value);
-  const cashCollected = sumBy(payments, (payment) => payment.amount);
-  const expenseTotal = sumBy(expenses, (expense) => expense.amount);
-  const supplierSpend = sumBy(purchaseOrders.filter((order) => order.payment_status === 'paid'), (order) => order.total_amount);
-  const grossProfit = completedSales.reduce((sum, sale) => {
-    const product = products.find((item) => item.id === sale.product_id);
-    return sum + ((Number(sale.unit_price || 0) - Number(product?.cost_price || 0)) * Number(sale.quantity || 0));
-  }, 0);
+  const handleRetryFailed = () => {
+    failedQueries.forEach((query) => query.refetch());
+  };
 
-  const revenue30 = sumBy(
-    completedSales.filter((sale) => isWithinRange(sale.sale_date, last30Start, now)),
-    (sale) => sale.total_amount
-  );
-  const revenuePrev30 = sumBy(
-    completedSales.filter((sale) => isWithinRange(sale.sale_date, prev30Start, prev30End)),
-    (sale) => sale.total_amount
-  );
-  const contacts30 = contacts.filter((contact) => isWithinRange(contact.created_date, last30Start, now)).length;
-  const contactsPrev30 = contacts.filter((contact) => isWithinRange(contact.created_date, prev30Start, prev30End)).length;
-  const orders30 = salesOrders.filter((order) => isWithinRange(order.order_date, last30Start, now)).length;
-  const ordersPrev30 = salesOrders.filter((order) => isWithinRange(order.order_date, prev30Start, prev30End)).length;
-  const receipts30 = payments.filter((payment) => isWithinRange(payment.payment_date, last30Start, now)).length;
-  const receiptsPrev30 = payments.filter((payment) => isWithinRange(payment.payment_date, prev30Start, prev30End)).length;
+  const handleSeedDemoData = async () => {
+    setIsSeeding(true);
+    try {
+      const result = await crmClient.seedDemoData();
+      await queryClient.invalidateQueries();
+      toast({
+        title: 'Sample demo data loaded',
+        description: result?.total
+          ? `Added ${result.total} sample records across your CRM workspace.`
+          : 'Your workspace is populated with sample records.',
+      });
+    } catch (error) {
+      toast({
+        title: 'Failed to load demo data',
+        description: error?.message || 'Please try again.',
+        variant: 'destructive',
+      });
+    } finally {
+      setIsSeeding(false);
+    }
+  };
 
-  const revenueTrend = trendMeta(revenue30, revenuePrev30);
-  const contactsTrend = trendMeta(contacts30, contactsPrev30);
-  const ordersTrend = trendMeta(orders30, ordersPrev30);
-  const receiptsTrend = trendMeta(receipts30, receiptsPrev30);
+  const now = useMemo(() => new Date(), []);
+  const rangeMeta = DATE_RANGES.find((item) => item.key === dateRange) || DATE_RANGES[0];
+  const dateWindow = useMemo(() => buildDateWindow(dateRange, now), [dateRange, now]);
 
-  const healthSignals = [
-    activeDeals.length > 0,
-    lowStockCount === 0,
-    openApprovals === 0,
-    criticalRisks <= 2,
-    receipts30 > 0,
-    customers > 0,
-  ].filter(Boolean).length;
-  const healthScore = Math.round((healthSignals / 6) * 100);
+  const metrics = useMemo(() => {
+    const productMap = new Map(products.map((product) => [product.id, product]));
+    const completedSales = sales.filter((sale) => sale.payment_status !== 'refunded');
+    const customers = contacts.filter((contact) => contact.status === 'customer').length;
+    const activeDeals = deals.filter((deal) => !['closed_won', 'closed_lost'].includes(deal.stage));
+    const activeDealStages = new Set(activeDeals.map((deal) => deal.stage).filter(Boolean)).size;
+    const wonDeals = deals.filter((deal) => deal.stage === 'closed_won');
+    const activeOnboarding = onboarding.filter((item) => item.onboarding_stage !== 'completed').length;
+    const openApprovals = approvals.filter((approval) => approval.status === 'pending').length;
+    const criticalRisks = risks.filter((risk) => ['critical', 'high'].includes(risk.severity)).length;
+    const activeProducts = products.filter((product) => product.status === 'active');
+    const lowStockCount = activeProducts.filter(
+      (product) => toNumber(product.stock_quantity) <= toNumber(product.reorder_level)
+    ).length;
+    const outOfStock = activeProducts.filter((product) => toNumber(product.stock_quantity) === 0).length;
 
-  const revenueMonthly = useMemo(() => Array.from({ length: 6 }, (_, index) => {
-    const month = subMonths(now, 5 - index);
-    const monthStart = startOfMonth(month);
-    const monthEnd = endOfMonth(month);
-    const monthlySalesRevenue = sumBy(
-      completedSales.filter((sale) => isWithinRange(sale.sale_date, monthStart, monthEnd)),
-      (sale) => sale.total_amount
-    );
-    const monthlyWonRevenue = sumBy(
-      wonDeals.filter((deal) => isWithinRange(deal.updated_date || deal.created_date, monthStart, monthEnd)),
-      (deal) => deal.value
-    );
-    const monthlyPurchases = sumBy(
-      purchaseOrders.filter((order) => isWithinRange(order.order_date, monthStart, monthEnd)),
+    const inventoryValue = sumBy(products, (product) => product.inventory_value);
+    const pipelineValue = sumBy(activeDeals, (deal) => deal.value);
+    const wonRevenue = sumBy(wonDeals, (deal) => deal.value);
+    const cashCollected = sumBy(payments, (payment) => payment.amount);
+    const expenseTotal = sumBy(expenses, (expense) => expense.amount);
+    const supplierSpend = sumBy(
+      purchaseOrders.filter((order) => order.payment_status === 'paid'),
       (order) => order.total_amount
     );
-    const monthlyExpenses = sumBy(
-      expenses.filter((expense) => isWithinRange(expense.expense_date, monthStart, monthEnd)),
-      (expense) => expense.amount
+    const grossProfit = completedSales.reduce((sum, sale) => {
+      const product = productMap.get(sale.product_id);
+      return sum + (toNumber(sale.unit_price) - toNumber(product?.cost_price)) * toNumber(sale.quantity);
+    }, 0);
+
+    const { start, end, prevStart, prevEnd, buckets } = dateWindow;
+
+    const revenueInRange = sumBy(
+      completedSales.filter((sale) => isWithinDateRange(sale.sale_date, start, end)),
+      (sale) => sale.total_amount
     );
+    const revenuePrevRange = sumBy(
+      completedSales.filter((sale) => isWithinDateRange(sale.sale_date, prevStart, prevEnd)),
+      (sale) => sale.total_amount
+    );
+    const contactsInRange = contacts.filter((contact) =>
+      isWithinDateRange(contact.created_date, start, end)
+    ).length;
+    const contactsPrevRange = contacts.filter((contact) =>
+      isWithinDateRange(contact.created_date, prevStart, prevEnd)
+    ).length;
+    const ordersInRange = salesOrders.filter((order) =>
+      isWithinDateRange(order.order_date, start, end)
+    ).length;
+    const ordersPrevRange = salesOrders.filter((order) =>
+      isWithinDateRange(order.order_date, prevStart, prevEnd)
+    ).length;
+    const paymentsInRange = payments.filter((payment) =>
+      isWithinDateRange(payment.payment_date, start, end)
+    );
+    const paymentsPrevRange = payments.filter((payment) =>
+      isWithinDateRange(payment.payment_date, prevStart, prevEnd)
+    );
+    const cashInRange = sumBy(paymentsInRange, (payment) => payment.amount);
+    const cashInPrevRange = sumBy(paymentsPrevRange, (payment) => payment.amount);
+
+    const revenueTrend = trendMeta(revenueInRange, revenuePrevRange);
+    const contactsTrend = trendMeta(contactsInRange, contactsPrevRange);
+    const ordersTrend = trendMeta(ordersInRange, ordersPrevRange);
+    const cashInTrend = trendMeta(cashInRange, cashInPrevRange);
+
+    const healthSignals = [
+      activeDeals.length > 0,
+      lowStockCount === 0,
+      openApprovals === 0,
+      criticalRisks <= 2,
+      paymentsInRange.length > 0,
+      customers > 0,
+    ].filter(Boolean).length;
+    const healthScore = Math.round((healthSignals / 6) * 100);
+
+    const revenueSeries = buckets.map((bucket) => {
+      const bucketSalesRevenue = sumBy(
+        completedSales.filter((sale) => isWithinDateRange(sale.sale_date, bucket.start, bucket.end)),
+        (sale) => sale.total_amount
+      );
+      const bucketWonRevenue = sumBy(
+        wonDeals.filter((deal) => isWithinDateRange(deal.updated_date || deal.created_date, bucket.start, bucket.end)),
+        (deal) => deal.value
+      );
+      const bucketPurchases = sumBy(
+        purchaseOrders.filter((order) => isWithinDateRange(order.order_date, bucket.start, bucket.end)),
+        (order) => order.total_amount
+      );
+      const bucketExpenses = sumBy(
+        expenses.filter((expense) => isWithinDateRange(expense.expense_date, bucket.start, bucket.end)),
+        (expense) => expense.amount
+      );
+      return {
+        label: bucket.label,
+        Revenue: bucketSalesRevenue + bucketWonRevenue,
+        Profit: bucketSalesRevenue + bucketWonRevenue - bucketPurchases - bucketExpenses,
+      };
+    });
+
+    const salesOrdersSeries = buckets.map((bucket) => ({
+      label: bucket.label,
+      Sales: completedSales.filter((sale) => isWithinDateRange(sale.sale_date, bucket.start, bucket.end)).length,
+      Orders: salesOrders.filter((order) => isWithinDateRange(order.order_date, bucket.start, bucket.end)).length,
+    }));
+
+    const sparkRevenue = revenueSeries.map((item) => item.Revenue);
+    const sparkContacts = buckets.map(
+      (bucket) => contacts.filter((contact) => isWithinDateRange(contact.created_date, bucket.start, bucket.end)).length
+    );
+    const sparkOrders = salesOrdersSeries.map((item) => item.Orders);
 
     return {
-      month: format(month, 'MMM'),
-      Revenue: monthlySalesRevenue + monthlyWonRevenue,
-      Profit: monthlySalesRevenue + monthlyWonRevenue - monthlyPurchases - monthlyExpenses,
+      completedSales,
+      customers,
+      activeDeals,
+      activeDealStages,
+      wonDeals,
+      activeOnboarding,
+      openApprovals,
+      criticalRisks,
+      lowStockCount,
+      outOfStock,
+      inventoryValue,
+      pipelineValue,
+      wonRevenue,
+      cashCollected,
+      expenseTotal,
+      supplierSpend,
+      grossProfit,
+      revenueInRange,
+      contactsInRange,
+      ordersInRange,
+      receiptsInRange: paymentsInRange.length,
+      cashInRange,
+      revenueTrend,
+      contactsTrend,
+      ordersTrend,
+      cashInTrend,
+      healthScore,
+      revenueSeries,
+      salesOrdersSeries,
+      sparkRevenue,
+      sparkContacts,
+      sparkOrders,
     };
-  }), [completedSales, expenses, now, purchaseOrders, wonDeals]);
+  }, [
+    approvals,
+    contacts,
+    dateWindow,
+    deals,
+    expenses,
+    onboarding,
+    payments,
+    products,
+    purchaseOrders,
+    risks,
+    sales,
+    salesOrders,
+  ]);
 
-  const salesOrdersMonthly = useMemo(() => Array.from({ length: 6 }, (_, index) => {
-    const month = subMonths(now, 5 - index);
-    const monthStart = startOfMonth(month);
-    const monthEnd = endOfMonth(month);
+  const healthMeta = useMemo(() => {
+    const score = metrics.healthScore;
+    const tone = score >= 75 ? 'success' : score >= 45 ? 'warning' : 'destructive';
+    const label = score >= 75 ? 'Good' : score >= 45 ? 'Monitor' : 'Attention';
+    const barClass = score >= 75 ? 'bg-success' : score >= 45 ? 'bg-warning' : 'bg-destructive';
 
-    return {
-      month: format(month, 'MMM'),
-      Sales: completedSales.filter((sale) => isWithinRange(sale.sale_date, monthStart, monthEnd)).length,
-      Orders: salesOrders.filter((order) => isWithinRange(order.order_date, monthStart, monthEnd)).length,
-    };
-  }), [completedSales, now, salesOrders]);
+    const issues = [];
+    if (metrics.openApprovals > 0) {
+      issues.push(`${metrics.openApprovals} open approval${metrics.openApprovals === 1 ? '' : 's'}`);
+    }
+    if (metrics.outOfStock > 0) {
+      issues.push(`${metrics.outOfStock} out-of-stock item${metrics.outOfStock === 1 ? '' : 's'}`);
+    }
+    if (metrics.lowStockCount > 0) {
+      issues.push(`${metrics.lowStockCount} low-stock item${metrics.lowStockCount === 1 ? '' : 's'}`);
+    }
+    if (metrics.criticalRisks > 0) {
+      issues.push(`${metrics.criticalRisks} high/critical risk${metrics.criticalRisks === 1 ? '' : 's'}`);
+    }
 
-  const sparkRevenue = revenueMonthly.map((item) => item.Revenue);
-  const sparkContacts = Array.from({ length: 6 }, (_, index) => {
-    const month = subMonths(now, 5 - index);
-    const monthStart = startOfMonth(month);
-    const monthEnd = endOfMonth(month);
-    return contacts.filter((contact) => isWithinRange(contact.created_date, monthStart, monthEnd)).length;
-  });
-  const sparkOrders = salesOrdersMonthly.map((item) => item.Orders);
+    const message =
+      issues.length > 0
+        ? `Watchlist: ${issues.join(', ')}.`
+        : 'Approvals are clear, risk exposure is contained, and stock coverage is healthy.';
 
-  const snapshotItems = [
-    { label: 'Low Stock Items', value: lowStockCount, note: `${products.length} products monitored`, color: CHART_COLORS.amber },
-    { label: 'Out of Stock', value: outOfStock, note: 'Items unavailable for sale', color: CHART_COLORS.red },
-    { label: 'High Risks', value: criticalRisks, note: 'Records flagged for review', color: '#f97316' },
-    { label: 'Open Approvals', value: openApprovals, note: `${quotes.length} quotes and ${purchaseOrders.length} POs in flow`, color: CHART_COLORS.purple },
-  ];
+    return { tone, label, barClass, message };
+  }, [metrics.criticalRisks, metrics.healthScore, metrics.lowStockCount, metrics.openApprovals, metrics.outOfStock]);
 
-  const recentActivity = activities.slice(0, 5).map((activity, index) => ({
-    id: activity.id || index,
-    title: activity.title || activity.activity_type || 'Workspace activity',
-    note: activity.description || activity.notes || activity.related_name || 'Updated operational record',
-    time: activity.created_date ? format(safeDate(activity.created_date) || now, 'h:mm a') : 'Just now',
-    color: [CHART_COLORS.blue, CHART_COLORS.green, CHART_COLORS.cyan, CHART_COLORS.amber, CHART_COLORS.purple][index % 5],
-  }));
+  const snapshotItems = useMemo(
+    () => [
+      {
+        label: 'Low Stock Items',
+        value: metrics.lowStockCount,
+        note: `${products.length} products monitored`,
+        tone: metrics.lowStockCount > 0 ? 'warning' : 'success',
+      },
+      {
+        label: 'Out of Stock',
+        value: metrics.outOfStock,
+        note: metrics.outOfStock > 0 ? 'Items unavailable for sale' : 'All active SKUs stocked',
+        tone: metrics.outOfStock > 0 ? 'destructive' : 'success',
+      },
+      {
+        label: 'High Risks',
+        value: metrics.criticalRisks,
+        note: metrics.criticalRisks > 0 ? 'Flagged for immediate review' : 'No high-severity alerts',
+        tone: metrics.criticalRisks > 0 ? 'warning' : 'success',
+      },
+      {
+        label: 'Open Approvals',
+        value: metrics.openApprovals,
+        note: `${quotes.length} quotes and ${purchaseOrders.length} POs in flow`,
+        tone: metrics.openApprovals > 0 ? 'info' : 'neutral',
+      },
+    ],
+    [metrics.criticalRisks, metrics.lowStockCount, metrics.openApprovals, metrics.outOfStock, products.length, purchaseOrders.length, quotes.length]
+  );
 
-  const fxPreview = SUPPORTED_CURRENCIES.filter((item) => item.code !== 'USD').slice(0, 10);
+  const recentActivity = useMemo(
+    () =>
+      activities.slice(0, 5).map((activity, index) => ({
+        id: activity.id || index,
+        title: activity.title || activity.activity_type || 'Workspace activity',
+        note: activity.description || activity.notes || activity.related_name || 'Updated operational record',
+        time: safeFormatDate(activity.created_date, 'h:mm a', 'Just now'),
+        tone: ACTIVITY_DOT_TONES[index % ACTIVITY_DOT_TONES.length],
+      })),
+    [activities]
+  );
 
-  const topCards = [
-    {
-      icon: BadgeDollarSign,
-      label: 'Revenue (Month)',
-      value: formatMoney(revenue30),
-      detail: `${completedSales.length} recorded sales`,
-      foot: `${revenueTrend.positive ? '+' : '-'}${revenueTrend.value.toFixed(1)}% vs previous 30 days`,
-      color: CHART_COLORS.green,
-      trend: revenueTrend.value,
-      trendPositive: revenueTrend.positive,
-    },
-    {
-      icon: TrendingUp,
-      label: 'Pipeline Value',
-      value: formatMoney(pipelineValue),
-      detail: `${activeDeals.length} open deals`,
-      foot: `${wonDeals.length} deals closed won`,
-      color: CHART_COLORS.blue,
-      trend: trendMeta(activeDeals.length, Math.max(activeDeals.length - 1, 0)).value,
-      trendPositive: true,
-    },
-    {
-      icon: Users,
-      label: 'Total Contacts',
-      value: contacts.length.toLocaleString(),
-      detail: `${customers} customers in workspace`,
-      foot: `${contactsTrend.positive ? '+' : '-'}${contactsTrend.value.toFixed(1)}% vs previous 30 days`,
-      color: CHART_COLORS.purple,
-      trend: contactsTrend.value,
-      trendPositive: contactsTrend.positive,
-    },
-    {
-      icon: Boxes,
-      label: 'Inventory Value',
-      value: formatMoney(inventoryValue),
-      detail: `${lowStockCount} low stock items`,
-      foot: `${products.length} active products`,
-      color: CHART_COLORS.amber,
-      trend: trendMeta(lowStockCount, Math.max(lowStockCount + 2, 1)).value,
-      trendPositive: false,
-    },
-    {
-      icon: WalletCards,
-      label: 'Cash In (Month)',
-      value: formatMoney(sumBy(payments.filter((payment) => isWithinRange(payment.payment_date, last30Start, now)), (payment) => payment.amount)),
-      detail: `${receipts30} receipts posted`,
-      foot: `${receiptsTrend.positive ? '+' : '-'}${receiptsTrend.value.toFixed(1)}% vs previous 30 days`,
-      color: CHART_COLORS.cyan,
-      trend: receiptsTrend.value,
-      trendPositive: receiptsTrend.positive,
-    },
-    {
-      icon: ClipboardCheck,
-      label: 'Open Approvals',
-      value: openApprovals.toLocaleString(),
-      detail: `${activeOnboarding} onboarding cases in progress`,
-      foot: openApprovals > 0 ? `${openApprovals} require action` : 'No pending approvals',
-      color: CHART_COLORS.purple,
-      trend: trendMeta(openApprovals, Math.max(openApprovals + 1, 1)).value,
-      trendPositive: false,
-    },
-  ];
+  const fxPreview = useMemo(
+    () => SUPPORTED_CURRENCIES.filter((item) => item.code !== 'USD').slice(0, 10),
+    []
+  );
+
+  const topCards = useMemo(
+    () => [
+      {
+        icon: BadgeDollarSign,
+        label: `Revenue (${rangeMeta.shortLabel})`,
+        value: formatMoney(metrics.revenueInRange),
+        detail: `${metrics.completedSales.length.toLocaleString()} total recorded sales`,
+        foot: metrics.revenueTrend.hasBaseline
+          ? `${formatTrendPill(metrics.revenueTrend)} vs ${rangeMeta.comparisonLabel}`
+          : `No sales in ${rangeMeta.comparisonLabel}`,
+        tone: 'success',
+        badgeText: formatTrendPill(metrics.revenueTrend),
+        badgeTone: metrics.revenueTrend.positive ? 'success' : 'destructive',
+      },
+      {
+        icon: TrendingUp,
+        label: 'Pipeline Value',
+        value: formatMoney(metrics.pipelineValue),
+        detail: `${metrics.activeDeals.length.toLocaleString()} open deals`,
+        foot: `${metrics.wonDeals.length.toLocaleString()} ${metrics.wonDeals.length === 1 ? 'deal' : 'deals'} closed won`,
+        tone: 'primary',
+        badgeText:
+          metrics.activeDealStages > 0
+            ? `${metrics.activeDealStages} stage${metrics.activeDealStages === 1 ? '' : 's'}`
+            : 'No open',
+        badgeTone: 'primary',
+      },
+      {
+        icon: Users,
+        label: 'Total Contacts',
+        value: contacts.length.toLocaleString(),
+        detail: `${metrics.customers.toLocaleString()} customers in workspace`,
+        foot: metrics.contactsTrend.hasBaseline
+          ? `${formatTrendPill(metrics.contactsTrend)} new vs ${rangeMeta.comparisonLabel}`
+          : `${metrics.contactsInRange.toLocaleString()} added in ${rangeMeta.shortLabel}`,
+        tone: 'info',
+        badgeText: formatTrendPill(metrics.contactsTrend),
+        badgeTone: metrics.contactsTrend.positive ? 'success' : 'destructive',
+      },
+      {
+        icon: Boxes,
+        label: 'Inventory Value',
+        value: formatMoney(metrics.inventoryValue),
+        detail: `${metrics.lowStockCount} low, ${metrics.outOfStock} out of stock`,
+        foot: `${products.length.toLocaleString()} products tracked`,
+        tone: 'warning',
+        badgeText:
+          metrics.outOfStock > 0
+            ? `${metrics.outOfStock} out`
+            : metrics.lowStockCount > 0
+              ? `${metrics.lowStockCount} low`
+              : 'Healthy',
+        badgeTone:
+          metrics.outOfStock > 0 ? 'destructive' : metrics.lowStockCount > 0 ? 'warning' : 'success',
+      },
+      {
+        icon: WalletCards,
+        label: `Cash In (${rangeMeta.shortLabel})`,
+        value: formatMoney(metrics.cashInRange),
+        detail: `${metrics.receiptsInRange.toLocaleString()} receipts posted`,
+        foot: metrics.cashInTrend.hasBaseline
+          ? `${formatTrendPill(metrics.cashInTrend)} vs ${rangeMeta.comparisonLabel}`
+          : `No receipts in ${rangeMeta.comparisonLabel}`,
+        tone: 'success',
+        badgeText: formatTrendPill(metrics.cashInTrend),
+        badgeTone: metrics.cashInTrend.positive ? 'success' : 'destructive',
+      },
+      {
+        icon: ClipboardCheck,
+        label: 'Open Approvals',
+        value: metrics.openApprovals.toLocaleString(),
+        detail: `${metrics.activeOnboarding.toLocaleString()} onboarding active`,
+        foot: metrics.openApprovals > 0 ? `${metrics.openApprovals} require action` : 'No pending approvals',
+        tone: metrics.openApprovals > 0 ? 'warning' : 'neutral',
+        badgeText: metrics.openApprovals > 0 ? 'Pending' : 'Clear',
+        badgeTone: metrics.openApprovals > 0 ? 'warning' : 'success',
+      },
+    ],
+    [contacts.length, formatMoney, metrics, products.length, rangeMeta]
+  );
 
   const quickActions = [
-    { label: 'Add New Contact', icon: UserPlus, color: CHART_COLORS.blue, to: '/contacts' },
-    { label: 'Create Quote', icon: FilePlus2, color: '#4f46e5', to: '/sales' },
-    { label: 'Record Sale', icon: ShoppingCart, color: CHART_COLORS.green, to: '/inventory' },
-    { label: 'Add Purchase Order', icon: PackagePlus, color: '#ea580c', to: '/procurement' },
-    { label: 'Record Payment', icon: ReceiptText, color: CHART_COLORS.cyan, to: '/sales' },
-    { label: 'View Reports', icon: ArrowUpRight, color: CHART_COLORS.purple, to: '/reports' },
+    { label: 'Add New Contact', icon: UserPlus, tone: 'primary', to: '/contacts?new=1' },
+    { label: 'Create Deal', icon: Handshake, tone: 'info', to: '/deals?new=1' },
+    { label: 'Create Quote', icon: FilePlus2, tone: 'primary', to: '/sales?tab=quotes&new=1' },
+    { label: 'Record Payment', icon: ReceiptText, tone: 'success', to: '/sales?tab=payments&new=1' },
+    { label: 'Add Product', icon: PackagePlus, tone: 'warning', to: '/inventory?new=1' },
+    { label: 'Log Risk', icon: ShieldAlert, tone: 'destructive', to: '/risk?new=1' },
   ];
+
+  const isEmptyWorkspace =
+    !primaryLoading && !hasError && contacts.length === 0 && deals.length === 0 && products.length === 0;
 
   if (primaryLoading) {
     return <DashboardSkeleton />;
   }
 
-  const revenueSummary = `Revenue and profit by month for the last six months. Total revenue ${formatMoney(
-    sumBy(revenueMonthly, (item) => item.Revenue)
-  )}, total profit ${formatMoney(sumBy(revenueMonthly, (item) => item.Profit))}.`;
-  const salesOrdersSummary = `Completed sales against booked orders by month for the last six months. ${sumBy(
-    salesOrdersMonthly,
+  const revenueSummary = `Revenue and operating result for ${rangeMeta.label}. Total revenue ${formatMoney(
+    sumBy(metrics.revenueSeries, (item) => item.Revenue)
+  )}, total profit ${formatMoney(sumBy(metrics.revenueSeries, (item) => item.Profit))}.`;
+  const salesOrdersSummary = `Completed sales against booked orders for ${rangeMeta.label}. ${sumBy(
+    metrics.salesOrdersSeries,
     (item) => item.Sales
-  )} sales and ${sumBy(salesOrdersMonthly, (item) => item.Orders)} orders.`;
+  )} sales and ${sumBy(metrics.salesOrdersSeries, (item) => item.Orders)} orders.`;
+
+  const lastUpdatedLabel = lastUpdated ? safeFormatDate(lastUpdated, 'h:mm a', '') : '';
+
+  const headerActions = (
+    <div className="flex flex-wrap items-center gap-2.5">
+      <div
+        role="group"
+        aria-label="Dashboard date range"
+        className="inline-flex h-10 items-center rounded-lg border border-border bg-muted/60 p-1"
+      >
+        {DATE_RANGES.map((range) => {
+          const active = dateRange === range.key;
+          return (
+            <button
+              key={range.key}
+              type="button"
+              onClick={() => setDateRange(range.key)}
+              aria-pressed={active}
+              className={cn(
+                'h-8 rounded-md px-2.5 text-xs font-semibold transition-colors',
+                active
+                  ? 'bg-card text-foreground shadow-sm'
+                  : 'text-muted-foreground hover:text-foreground'
+              )}
+            >
+              {range.shortLabel}
+            </button>
+          );
+        })}
+      </div>
+
+      <div className="inline-flex h-10 items-center gap-2 rounded-lg border border-border bg-card px-3 text-xs font-medium text-muted-foreground">
+        <CalendarDays className="h-3.5 w-3.5" aria-hidden="true" />
+        <span className="tabular-nums text-foreground">{format(now, 'MMM d, yyyy')}</span>
+        <span className="h-3.5 w-px bg-border" aria-hidden="true" />
+        <span className="font-semibold text-foreground">
+          {currencyInfo.symbol} {currency}
+        </span>
+      </div>
+
+      <Button
+        variant="outline"
+        size="icon"
+        className="h-10 w-10"
+        onClick={() => fetchRates(true)}
+        disabled={ratesLoading}
+        aria-label="Refresh exchange rates"
+        title="Refresh exchange rates"
+      >
+        <RefreshCw className={cn('h-4 w-4', ratesLoading && 'animate-spin')} aria-hidden="true" />
+      </Button>
+    </div>
+  );
 
   return (
     <div className="space-y-6">
-      <section className="flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between">
-        <div>
-          <h1 className="text-[2rem] font-semibold tracking-tight text-slate-950">Dashboard</h1>
-          <p className="mt-1 text-sm text-slate-500">
-            Welcome back, {user?.first_name || user?.full_name || 'Admin'}. Here&apos;s what&apos;s happening with your business today.
-          </p>
-        </div>
-        <div className="flex flex-wrap gap-3">
-          <HeaderControl>
-            <CalendarDays className="h-4 w-4 text-slate-500" />
-            {format(now, 'MMM d, yyyy')}
-          </HeaderControl>
-          <HeaderControl>
-            {currencyInfo.symbol} {currency}
-          </HeaderControl>
-          <HeaderControl onClick={() => fetchRates(true)} disabled={ratesLoading} aria-label="Refresh exchange rates">
-            <RefreshCw className={cn('h-4 w-4 text-slate-500', ratesLoading && 'animate-spin')} aria-hidden="true" />
-          </HeaderControl>
-        </div>
-      </section>
+      <PageHeader
+        title="Dashboard"
+        subtitle={`Welcome back, ${user?.first_name || user?.full_name || 'Admin'}. Here's what's happening with your business.`}
+        actions={headerActions}
+      />
 
-      <section className="grid gap-5 xl:grid-cols-[1.45fr_0.9fr]">
-        <div className="rounded-[32px] border border-slate-200 bg-[radial-gradient(circle_at_top_left,rgba(37,99,235,0.08),transparent_42%),linear-gradient(180deg,#ffffff_0%,#f8fbff_100%)] p-6 shadow-[0_20px_50px_-36px_rgba(15,23,42,0.35)]">
-          <div className="grid gap-6 lg:grid-cols-[1.15fr_0.85fr]">
-            <div className="flex gap-4">
-              <div className="flex h-24 w-24 flex-shrink-0 items-center justify-center rounded-[28px] bg-[linear-gradient(145deg,#2563eb,#1d4ed8)] shadow-[0_20px_35px_-24px_rgba(37,99,235,0.85)]">
-                <Building2 className="h-10 w-10 text-white" />
-              </div>
-              <div className="min-w-0">
-                <div className="flex flex-wrap items-center gap-3">
-                  <h2 className="text-[1.8rem] font-semibold tracking-tight text-slate-950">{profile.companyName || 'RiskFlow CRM'}</h2>
-                  <span className="rounded-full bg-blue-50 px-3 py-1 text-xs font-semibold text-blue-600">Active</span>
+      {hasError ? (
+        <div
+          role="alert"
+          className="flex flex-col items-start justify-between gap-3 rounded-xl border border-destructive/30 bg-destructive/10 px-4 py-3 text-sm text-destructive sm:flex-row sm:items-center"
+        >
+          <div className="flex items-start gap-2.5">
+            <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+            <div>
+              <p className="font-semibold">Some dashboard data failed to load</p>
+              <p className="text-xs opacity-90">
+                {failedQueries.length} dataset{failedQueries.length === 1 ? '' : 's'} returned an error. Totals may be incomplete.
+              </p>
+            </div>
+          </div>
+          <Button variant="outline" size="sm" onClick={handleRetryFailed} className="shrink-0 border-destructive/40 text-destructive hover:bg-destructive/10">
+            <RefreshCw className="mr-1.5 h-3.5 w-3.5" aria-hidden="true" />
+            Retry
+          </Button>
+        </div>
+      ) : null}
+
+      {isEmptyWorkspace ? (
+        <div className="flex flex-col items-start justify-between gap-4 rounded-2xl border border-primary/25 bg-primary/5 p-5 sm:flex-row sm:items-center">
+          <div className="flex items-start gap-3.5">
+            <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-primary/15 text-primary">
+              <Sparkles className="h-5 w-5" aria-hidden="true" />
+            </div>
+            <div>
+              <h2 className="text-base font-semibold text-foreground">Welcome to {profile.companyName || 'RiskFlow CRM'}</h2>
+              <p className="mt-0.5 text-sm text-muted-foreground">
+                Your workspace is currently empty. Add your own records or load sample demo data to explore dashboards, pipeline, inventory, and reports right away.
+              </p>
+            </div>
+          </div>
+          <Button onClick={handleSeedDemoData} disabled={isSeeding} className="shrink-0">
+            {isSeeding ? (
+              <RefreshCw className="mr-2 h-4 w-4 animate-spin" aria-hidden="true" />
+            ) : (
+              <Sparkles className="mr-2 h-4 w-4" aria-hidden="true" />
+            )}
+            {isSeeding ? 'Loading Demo Data...' : 'Load Sample Demo Data'}
+          </Button>
+        </div>
+      ) : null}
+
+      <section className="grid gap-5 xl:grid-cols-[minmax(0,1.35fr)_minmax(0,1fr)]">
+        <div className="rounded-2xl border border-border bg-card bg-[radial-gradient(circle_at_top_left,hsl(var(--primary)/0.08),transparent_48%)] p-5 shadow-sm sm:p-6">
+          <div className="grid gap-5 lg:grid-cols-[minmax(0,1.2fr)_minmax(200px,0.85fr)]">
+            <div className="flex min-w-0 flex-col justify-between gap-3">
+              <div className="flex min-w-0 items-start gap-3.5">
+                <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl bg-primary text-primary-foreground shadow-sm sm:h-14 sm:w-14">
+                  <Building2 className="h-6 w-6 sm:h-7 sm:w-7" aria-hidden="true" />
                 </div>
-                <p className="mt-2 text-xl font-medium text-slate-800">Business Overview</p>
-                <p className="mt-2 text-sm text-slate-500">
-                  {openApprovals === 0 && lowStockCount === 0 ? 'You are all set. Keep up the operational pace.' : 'A few areas need attention before they become blockers.'}
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h2 className="break-words text-lg font-semibold leading-snug tracking-tight text-card-foreground sm:text-xl">
+                      {profile.companyName || 'RiskFlow CRM'}
+                    </h2>
+                    <span className="shrink-0 rounded-full border border-primary/20 bg-primary/10 px-2.5 py-0.5 text-xs font-semibold text-primary">
+                      Active
+                    </span>
+                  </div>
+                  <p className="mt-1 text-sm font-medium text-foreground">Business Overview</p>
+                </div>
+              </div>
+              <div className="min-w-0 space-y-2">
+                <p className="text-sm text-muted-foreground">
+                  {metrics.healthScore >= 75
+                    ? 'Operations are tracking well. Keep up the momentum.'
+                    : 'A few operational items need attention before they become blockers.'}
                 </p>
-                <p className="mt-5 text-sm text-slate-500">{profile.companyAddress || 'Workspace address not configured'}</p>
+                <p className="break-words text-xs leading-relaxed text-muted-foreground">
+                  {profile.companyAddress || 'Workspace address not configured'}
+                </p>
               </div>
             </div>
 
-            <div className="rounded-[28px] border border-slate-100 bg-white/85 p-5">
-              <p className="text-lg font-semibold text-slate-900">Business Health Score</p>
-              <div className="mt-4 flex items-end gap-2">
-                <span className="text-6xl font-semibold leading-none text-emerald-600">{healthScore}</span>
-                <span className="mb-2 text-2xl text-slate-500">/100</span>
-                <span className="mb-2 ml-2 rounded-full bg-emerald-50 px-3 py-1 text-sm font-semibold text-emerald-600">
-                  {healthScore >= 70 ? 'Good' : healthScore >= 45 ? 'Monitor' : 'Attention'}
+            <div className="rounded-xl border border-border bg-muted/40 p-4 sm:p-5">
+              <p className="text-sm font-semibold text-card-foreground">Business Health Score</p>
+              <div className="mt-3 flex flex-wrap items-end gap-2">
+                <span className={cn('text-5xl font-semibold leading-none tabular-nums', TONE_STYLES[healthMeta.tone].text)}>
+                  {metrics.healthScore}
+                </span>
+                <span className="mb-1 text-lg tabular-nums text-muted-foreground">/100</span>
+                <span
+                  className={cn(
+                    'mb-1 ml-auto rounded-full border px-2.5 py-0.5 text-xs font-semibold',
+                    TONE_STYLES[healthMeta.tone].badge
+                  )}
+                >
+                  {healthMeta.label}
                 </span>
               </div>
-              <div className="mt-4 h-2 rounded-full bg-slate-100">
-                <div className="h-2 rounded-full bg-[linear-gradient(90deg,#22c55e,#10b981)]" style={{ width: `${healthScore}%` }} />
+              <div className="mt-3.5 h-2 overflow-hidden rounded-full bg-muted">
+                <div
+                  className={cn('h-2 rounded-full transition-all duration-300', healthMeta.barClass)}
+                  style={{ width: `${metrics.healthScore}%` }}
+                />
               </div>
-              <p className="mt-3 text-sm text-slate-500">
-                {openApprovals > 0 ? `${openApprovals} open approvals are dragging the score down.` : 'Approvals are clear and stock coverage is stable.'}
-              </p>
+              <p className="mt-2.5 text-xs text-muted-foreground">{healthMeta.message}</p>
             </div>
           </div>
         </div>
 
-        <div className="rounded-[32px] border border-slate-200 bg-white p-5 shadow-[0_20px_50px_-36px_rgba(15,23,42,0.35)]">
+        <div className="rounded-2xl border border-border bg-card p-5 shadow-sm">
           <HeroMetric
             icon={TrendingUp}
-            label="Revenue (30D)"
-            value={formatMoney(revenue30)}
-            trend={revenueTrend.value}
-            trendPositive={revenueTrend.positive}
-            spark={sparkRevenue}
-            color={CHART_COLORS.green}
+            label={`Revenue (${rangeMeta.shortLabel})`}
+            value={formatMoney(metrics.revenueInRange)}
+            trend={metrics.revenueTrend}
+            spark={metrics.sparkRevenue}
+            strokeColor={CHART_PALETTE.success}
+            tone="success"
+            sparkLabel={`Revenue trend over ${rangeMeta.label}`}
           />
           <HeroMetric
             icon={Users}
-            label="New Contacts (30D)"
-            value={contacts30.toLocaleString()}
-            trend={contactsTrend.value}
-            trendPositive={contactsTrend.positive}
-            spark={sparkContacts}
-            color={CHART_COLORS.blue}
+            label={`New Contacts (${rangeMeta.shortLabel})`}
+            value={metrics.contactsInRange.toLocaleString()}
+            trend={metrics.contactsTrend}
+            spark={metrics.sparkContacts}
+            strokeColor={CHART_PALETTE.primary}
+            tone="primary"
+            sparkLabel={`New contacts trend over ${rangeMeta.label}`}
           />
           <HeroMetric
             icon={ShoppingCart}
-            label="Orders (30D)"
-            value={orders30.toLocaleString()}
-            trend={ordersTrend.value}
-            trendPositive={ordersTrend.positive}
-            spark={sparkOrders}
-            color={CHART_COLORS.amber}
+            label={`Orders (${rangeMeta.shortLabel})`}
+            value={metrics.ordersInRange.toLocaleString()}
+            trend={metrics.ordersTrend}
+            spark={metrics.sparkOrders}
+            strokeColor={CHART_PALETTE.warning}
+            tone="warning"
+            sparkLabel={`Orders trend over ${rangeMeta.label}`}
           />
         </div>
       </section>
 
-      <section className="grid gap-4 sm:grid-cols-2 xl:grid-cols-6">
+      <section className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-6">
         {topCards.map((card) => (
           <MetricCard key={card.label} {...card} />
         ))}
       </section>
 
-      <PanelCard title="Quick Actions" subtitle="Move directly into the most common business tasks.">
-        <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-6">
+      <PanelCard title="Quick Actions" subtitle="Jump straight into creating records or resolving tasks.">
+        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-6">
           {quickActions.map((action) => (
             <ActionButton key={action.label} {...action} onClick={() => navigate(action.to)} />
           ))}
@@ -675,31 +1127,54 @@ export default function Dashboard() {
       <section className="grid gap-5 xl:grid-cols-[1.1fr_1fr_0.8fr]">
         <PanelCard
           title="Revenue Overview"
-          subtitle="Revenue and operating result over the last six months"
-          right={<span className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-medium text-slate-600">This Year</span>}
+          subtitle={`Revenue and operating result for ${rangeMeta.label.toLowerCase()}`}
+          right={
+            <span className="rounded-lg border border-border bg-muted/60 px-2.5 py-1 text-xs font-medium text-muted-foreground">
+              {rangeMeta.label}
+            </span>
+          }
         >
           <div className="h-[280px] w-full" role="img" aria-label={revenueSummary}>
             <ResponsiveContainer width="100%" height="100%">
-              <AreaChart data={revenueMonthly} margin={{ top: 10, right: 8, left: -20, bottom: 0 }}>
+              <AreaChart data={metrics.revenueSeries} margin={{ top: 10, right: 8, left: -12, bottom: 0 }}>
                 <defs>
-                  <linearGradient id="revenueFill" x1="0" y1="0" x2="0" y2="1">
-                    <stop offset="5%" stopColor={CHART_COLORS.blue} stopOpacity={0.18} />
-                    <stop offset="95%" stopColor={CHART_COLORS.blue} stopOpacity={0} />
+                  <linearGradient id="dashboardRevenueFill" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="5%" stopColor={CHART_PALETTE.primary} stopOpacity={0.22} />
+                    <stop offset="95%" stopColor={CHART_PALETTE.primary} stopOpacity={0} />
                   </linearGradient>
-                  <linearGradient id="profitFill" x1="0" y1="0" x2="0" y2="1">
-                    <stop offset="5%" stopColor={CHART_COLORS.green} stopOpacity={0.16} />
-                    <stop offset="95%" stopColor={CHART_COLORS.green} stopOpacity={0} />
+                  <linearGradient id="dashboardProfitFill" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="5%" stopColor={CHART_PALETTE.success} stopOpacity={0.2} />
+                    <stop offset="95%" stopColor={CHART_PALETTE.success} stopOpacity={0} />
                   </linearGradient>
                 </defs>
-                <CartesianGrid vertical={false} strokeDasharray="3 3" stroke="#e2e8f0" />
-                <XAxis dataKey="month" tickLine={false} axisLine={false} tick={{ fill: '#64748b', fontSize: 12 }} />
-                <YAxis tickLine={false} axisLine={false} tick={{ fill: '#64748b', fontSize: 12 }} tickFormatter={(value) => formatMoneyCompact(value)} />
-                <Tooltip
-                  formatter={(value) => formatMoney(value)}
-                  contentStyle={{ borderRadius: 16, borderColor: '#e2e8f0', boxShadow: '0 18px 40px -28px rgba(15,23,42,0.35)' }}
+                <CartesianGrid vertical={false} strokeDasharray="3 3" stroke={CHART_PALETTE.border} />
+                <XAxis
+                  dataKey="label"
+                  tickLine={false}
+                  axisLine={false}
+                  tick={{ fill: CHART_PALETTE.muted, fontSize: 12 }}
                 />
-                <Area type="monotone" dataKey="Revenue" stroke={CHART_COLORS.blue} strokeWidth={3} fill="url(#revenueFill)" />
-                <Area type="monotone" dataKey="Profit" stroke={CHART_COLORS.green} strokeWidth={3} fill="url(#profitFill)" />
+                <YAxis
+                  tickLine={false}
+                  axisLine={false}
+                  tick={{ fill: CHART_PALETTE.muted, fontSize: 12 }}
+                  tickFormatter={(value) => formatMoneyCompact(value)}
+                />
+                <Tooltip content={<DashboardTooltip valueFormatter={(value) => formatMoney(value)} />} />
+                <Area
+                  type="monotone"
+                  dataKey="Revenue"
+                  stroke={CHART_PALETTE.primary}
+                  strokeWidth={2.5}
+                  fill="url(#dashboardRevenueFill)"
+                />
+                <Area
+                  type="monotone"
+                  dataKey="Profit"
+                  stroke={CHART_PALETTE.success}
+                  strokeWidth={2.5}
+                  fill="url(#dashboardProfitFill)"
+                />
               </AreaChart>
             </ResponsiveContainer>
           </div>
@@ -707,18 +1182,35 @@ export default function Dashboard() {
 
         <PanelCard
           title="Sales & Orders"
-          subtitle="Closed sales against booked orders"
-          right={<span className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-medium text-slate-600">This Year</span>}
+          subtitle="Completed sales against booked orders"
+          right={
+            <span className="rounded-lg border border-border bg-muted/60 px-2.5 py-1 text-xs font-medium text-muted-foreground">
+              {rangeMeta.label}
+            </span>
+          }
         >
           <div className="h-[280px] w-full" role="img" aria-label={salesOrdersSummary}>
             <ResponsiveContainer width="100%" height="100%">
-              <BarChart data={salesOrdersMonthly} margin={{ top: 10, right: 8, left: -20, bottom: 0 }} barGap={10}>
-                <CartesianGrid vertical={false} strokeDasharray="3 3" stroke="#e2e8f0" />
-                <XAxis dataKey="month" tickLine={false} axisLine={false} tick={{ fill: '#64748b', fontSize: 12 }} />
-                <YAxis tickLine={false} axisLine={false} tick={{ fill: '#64748b', fontSize: 12 }} />
-                <Tooltip contentStyle={{ borderRadius: 16, borderColor: '#e2e8f0', boxShadow: '0 18px 40px -28px rgba(15,23,42,0.35)' }} />
-                <Bar dataKey="Sales" fill={CHART_COLORS.blue} radius={[8, 8, 0, 0]} />
-                <Bar dataKey="Orders" fill={CHART_COLORS.green} radius={[8, 8, 0, 0]} />
+              <BarChart data={metrics.salesOrdersSeries} margin={{ top: 10, right: 8, left: -16, bottom: 0 }} barGap={8}>
+                <CartesianGrid vertical={false} strokeDasharray="3 3" stroke={CHART_PALETTE.border} />
+                <XAxis
+                  dataKey="label"
+                  tickLine={false}
+                  axisLine={false}
+                  tick={{ fill: CHART_PALETTE.muted, fontSize: 12 }}
+                />
+                <YAxis
+                  tickLine={false}
+                  axisLine={false}
+                  allowDecimals={false}
+                  tick={{ fill: CHART_PALETTE.muted, fontSize: 12 }}
+                />
+                <Tooltip
+                  cursor={{ fill: 'hsl(var(--muted) / 0.5)' }}
+                  content={<DashboardTooltip valueFormatter={(value) => toNumber(value).toLocaleString()} />}
+                />
+                <Bar dataKey="Sales" fill={CHART_PALETTE.primary} radius={[6, 6, 0, 0]} />
+                <Bar dataKey="Orders" fill={CHART_PALETTE.success} radius={[6, 6, 0, 0]} />
               </BarChart>
             </ResponsiveContainer>
           </div>
@@ -726,19 +1218,23 @@ export default function Dashboard() {
 
         <div className="space-y-5">
           <PanelCard title="Recent Activity">
-            <div className="space-y-3">
-              {recentActivity.length ? recentActivity.map((item) => (
-                <ActivityItem key={item.id} {...item} />
-              )) : (
-                <div className="rounded-2xl border border-dashed border-slate-200 bg-slate-50 px-4 py-8 text-center text-sm text-slate-500">
-                  No recent activity yet.
-                </div>
-              )}
-            </div>
+            {recentActivity.length ? (
+              <div className="space-y-2.5">
+                {recentActivity.map((item) => (
+                  <ActivityItem key={item.id} {...item} />
+                ))}
+              </div>
+            ) : (
+              <EmptyState
+                icon={ActivityIcon}
+                title="No activity yet"
+                description="Recent actions across contacts, deals, and orders will appear here."
+              />
+            )}
           </PanelCard>
 
           <PanelCard title="Inventory & Risk Snapshot">
-            <div className="space-y-3">
+            <div className="space-y-2.5">
               {snapshotItems.map((item) => (
                 <SnapshotItem key={item.label} {...item} />
               ))}
@@ -749,47 +1245,63 @@ export default function Dashboard() {
 
       <PanelCard
         title="Exchange Rates (vs USD)"
-        subtitle={lastUpdated ? `Updated ${format(lastUpdated, 'h:mm a')}` : ratesSource === 'fallback' ? 'Using offline fallback rates' : 'Live rates'}
+        subtitle={
+          lastUpdatedLabel
+            ? `Updated ${lastUpdatedLabel}`
+            : ratesSource === 'fallback'
+              ? 'Using offline fallback rates'
+              : 'Live rates'
+        }
         right={
-          <Button variant="outline" className="rounded-xl border-slate-200 bg-white" onClick={() => fetchRates(true)} disabled={ratesLoading}>
-            <RefreshCw className={cn('mr-2 h-4 w-4', ratesLoading && 'animate-spin')} />
+          <Button variant="outline" size="sm" onClick={() => fetchRates(true)} disabled={ratesLoading}>
+            <RefreshCw className={cn('mr-2 h-3.5 w-3.5', ratesLoading && 'animate-spin')} aria-hidden="true" />
             Refresh
           </Button>
         }
       >
-        <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-5">
+        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
           {fxPreview.map((item) => (
             <FxRateCard
               key={item.code}
               code={item.code}
               symbol={item.symbol}
-              value={formatConvertedMoney(Number(rates?.[item.code] || 0), item.code)}
+              value={formatConvertedMoney(toNumber(rates?.[item.code]), item.code)}
               selected={item.code === currency}
             />
           ))}
         </div>
       </PanelCard>
 
-      <section className="grid gap-4 md:grid-cols-2 xl:grid-cols-4">
-        <div className="rounded-[26px] border border-slate-200 bg-white p-5 shadow-[0_16px_40px_-34px_rgba(15,23,42,0.35)]">
-          <p className="text-sm font-semibold text-slate-900">Closed Revenue</p>
-          <p className="mt-2 text-3xl font-semibold tracking-tight text-slate-950">{formatMoney(wonRevenue)}</p>
-          <p className="mt-2 text-sm text-slate-500">{activeDeals.length} deals still in pipeline</p>
+      <section className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+        <div className="min-w-0 rounded-2xl border border-border bg-card p-5 shadow-sm">
+          <p className="text-sm font-medium text-muted-foreground">Closed Revenue</p>
+          <p className="mt-2 truncate text-2xl font-semibold tabular-nums tracking-tight text-card-foreground sm:text-3xl">
+            {formatMoney(metrics.wonRevenue)}
+          </p>
+          <p className="mt-1.5 text-xs text-muted-foreground">{metrics.activeDeals.length.toLocaleString()} deals still in pipeline</p>
         </div>
-        <div className="rounded-[26px] border border-slate-200 bg-white p-5 shadow-[0_16px_40px_-34px_rgba(15,23,42,0.35)]">
-          <p className="text-sm font-semibold text-slate-900">Supplier Spend</p>
-          <p className="mt-2 text-3xl font-semibold tracking-tight text-slate-950">{formatMoney(supplierSpend)}</p>
-          <p className="mt-2 text-sm text-slate-500">{purchaseOrders.length} purchase orders processed</p>
+        <div className="min-w-0 rounded-2xl border border-border bg-card p-5 shadow-sm">
+          <p className="text-sm font-medium text-muted-foreground">Supplier Spend</p>
+          <p className="mt-2 truncate text-2xl font-semibold tabular-nums tracking-tight text-card-foreground sm:text-3xl">
+            {formatMoney(metrics.supplierSpend)}
+          </p>
+          <p className="mt-1.5 text-xs text-muted-foreground">{purchaseOrders.length.toLocaleString()} purchase orders processed</p>
         </div>
-        <div className="rounded-[26px] border border-slate-200 bg-white p-5 shadow-[0_16px_40px_-34px_rgba(15,23,42,0.35)]">
-          <p className="text-sm font-semibold text-slate-900">Operating Costs</p>
-          <p className="mt-2 text-3xl font-semibold tracking-tight text-slate-950">{formatMoney(expenseTotal)}</p>
-          <p className="mt-2 text-sm text-slate-500">{expenses.length} expenses recorded</p>
+        <div className="min-w-0 rounded-2xl border border-border bg-card p-5 shadow-sm">
+          <p className="text-sm font-medium text-muted-foreground">Operating Costs</p>
+          <p className="mt-2 truncate text-2xl font-semibold tabular-nums tracking-tight text-card-foreground sm:text-3xl">
+            {formatMoney(metrics.expenseTotal)}
+          </p>
+          <p className="mt-1.5 text-xs text-muted-foreground">{expenses.length.toLocaleString()} expenses recorded</p>
         </div>
-        <div className="rounded-[26px] border border-slate-200 bg-white p-5 shadow-[0_16px_40px_-34px_rgba(15,23,42,0.35)]">
-          <p className="text-sm font-semibold text-slate-900">Gross Profit</p>
-          <p className="mt-2 text-3xl font-semibold tracking-tight text-slate-950">{formatMoney(grossProfit)}</p>
-          <p className="mt-2 text-sm text-slate-500">{formatMoney(cashCollected)} cash collected so far</p>
+        <div className="min-w-0 rounded-2xl border border-border bg-card p-5 shadow-sm">
+          <p className="text-sm font-medium text-muted-foreground">Gross Profit</p>
+          <p className="mt-2 truncate text-2xl font-semibold tabular-nums tracking-tight text-card-foreground sm:text-3xl">
+            {formatMoney(metrics.grossProfit)}
+          </p>
+          <p className="mt-1.5 text-xs text-muted-foreground">
+            <span className="tabular-nums">{formatMoney(metrics.cashCollected)}</span> cash collected so far
+          </p>
         </div>
       </section>
     </div>

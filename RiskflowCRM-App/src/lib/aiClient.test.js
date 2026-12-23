@@ -22,6 +22,7 @@ vi.mock('@/api/crmClient', () => {
   };
 });
 
+import { crmClient } from '@/api/crmClient';
 import { getAiProviderConfig, hasAnyAiKey, sendAiMessage, buildWorkspaceSnapshot } from './aiClient';
 
 const jsonResponse = (body, status = 200) =>
@@ -464,5 +465,170 @@ describe('buildWorkspaceSnapshot', () => {
     expect(snapshot.counts.contacts).toBe(0);
     expect(snapshot.counts.openApprovals).toBe(0);
     expect(snapshot.highlights.activeDeals).toEqual([]);
+  });
+
+  it('uses approval entity_type (falling back to request_type) and includes approval title', async () => {
+    crmClient.approvals.list.mockResolvedValueOnce([
+      { entity_type: 'PurchaseOrder', request_type: 'legacy', title: 'PO-101 Steel', amount: 500, status: 'pending' },
+      { request_type: 'Expense', title: 'Team offsite', amount: 200, status: 'pending' },
+    ]);
+
+    const snapshot = await buildWorkspaceSnapshot({}, undefined);
+    expect(snapshot.highlights.openApprovals).toEqual([
+      { type: 'PurchaseOrder', title: 'PO-101 Steel', amount: 500, status: 'pending' },
+      { type: 'Expense', title: 'Team offsite', amount: 200, status: 'pending' },
+    ]);
+  });
+
+  it('fetches full lists without a 20-record cap so counts stay accurate while capping highlights at 15', async () => {
+    const manySales = Array.from({ length: 32 }, (_, index) => ({
+      product_name: `Item ${index}`,
+      customer_name: `Cust ${index}`,
+      total_amount: 10,
+      payment_status: 'paid',
+    }));
+    const manyApprovals = Array.from({ length: 24 }, (_, index) => ({
+      entity_type: 'Quote',
+      title: `QT-${index}`,
+      amount: 100,
+      status: 'pending',
+    }));
+    crmClient.sales.list.mockResolvedValueOnce(manySales);
+    crmClient.approvals.list.mockResolvedValueOnce(manyApprovals);
+
+    const snapshot = await buildWorkspaceSnapshot({}, undefined);
+    expect(crmClient.sales.list).toHaveBeenLastCalledWith('-sale_date');
+    expect(crmClient.approvals.list).toHaveBeenLastCalledWith('-created_date');
+    expect(snapshot.counts.sales).toBe(32);
+    expect(snapshot.counts.openApprovals).toBe(24);
+    expect(snapshot.highlights.recentSales).toHaveLength(15);
+    expect(snapshot.highlights.openApprovals).toHaveLength(15);
+  });
+
+  it('applies optional currency conversion and labels amounts in the target currency or base USD', async () => {
+    crmClient.entities.Deal.list.mockResolvedValueOnce([{ title: 'Big Deal', stage: 'proposal', value: 100 }]);
+    crmClient.sales.list.mockResolvedValueOnce([{ product_name: 'Widget', customer_name: 'Ann', total_amount: 50, payment_status: 'paid' }]);
+    crmClient.approvals.list.mockResolvedValueOnce([{ entity_type: 'Expense', title: 'Travel', amount: 20, status: 'pending' }]);
+
+    const converted = await buildWorkspaceSnapshot(
+      { companyName: 'Acme' },
+      { code: 'INR', symbol: '₹' },
+      { convertAmount: (amount) => amount * 80, currencyCode: 'INR', currencySymbol: '₹' }
+    );
+    expect(converted.company.currency).toBe('INR');
+    expect(converted.company.amountsCurrency).toBe('INR');
+    expect(converted.company.currencySymbol).toBe('₹');
+    expect(converted.highlights.activeDeals[0].value).toBe(8000);
+    expect(converted.highlights.recentSales[0].amount).toBe(4000);
+    expect(converted.highlights.openApprovals[0].amount).toBe(1600);
+
+    fetchMock.mockResolvedValueOnce(jsonResponse(openAiReply('ok')));
+    await sendAiMessage({
+      profile: baseProfile,
+      currencyInfo: { code: 'EUR' },
+      mode: 'focus',
+      messages: userMessages,
+    });
+    const systemPrompt = JSON.parse(fetchMock.mock.calls.at(-1)[1].body).messages[0].content;
+    expect(systemPrompt).toContain('Monetary amounts in the snapshot are expressed in USD.');
+  });
+});
+
+describe('Phase 1B sendAiMessage regressions', () => {
+  it('sets max_tokens on OpenAI requests and extracts real usage from OpenAI, Anthropic, and Gemini', async () => {
+    fetchMock.mockResolvedValueOnce(jsonResponse({
+      ...openAiReply('Hi'),
+      usage: { prompt_tokens: 42, completion_tokens: 18, total_tokens: 60 },
+    }));
+    const openAiResult = await sendAiMessage({ profile: baseProfile, mode: 'general', messages: userMessages });
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body).max_tokens).toBe(1200);
+    expect(openAiResult.usage).toEqual({ promptTokens: 42, completionTokens: 18, totalTokens: 60 });
+
+    fetchMock.mockResolvedValueOnce(jsonResponse({
+      ...anthropicReply('Yo'),
+      usage: { input_tokens: 30, output_tokens: 12 },
+    }));
+    const anthropicResult = await sendAiMessage({
+      profile: { ...baseProfile, aiProvider: 'anthropic' },
+      mode: 'general',
+      messages: userMessages,
+    });
+    expect(anthropicResult.usage).toEqual({ promptTokens: 30, completionTokens: 12, totalTokens: 42 });
+
+    fetchMock.mockResolvedValueOnce(jsonResponse({
+      ...geminiReply('Hey'),
+      usageMetadata: { promptTokenCount: 20, candidatesTokenCount: 5, totalTokenCount: 25 },
+    }));
+    const geminiResult = await sendAiMessage({
+      profile: { ...baseProfile, aiProvider: 'gemini' },
+      mode: 'general',
+      messages: userMessages,
+    });
+    expect(geminiResult.usage).toEqual({ promptTokens: 20, completionTokens: 5, totalTokens: 25 });
+  });
+
+  it('sanitizes Anthropic history by dropping leading assistant and empty messages and merging consecutive roles', async () => {
+    fetchMock.mockResolvedValueOnce(jsonResponse(anthropicReply('Done')));
+    await sendAiMessage({
+      profile: { ...baseProfile, aiProvider: 'anthropic' },
+      mode: 'general',
+      messages: [
+        { role: 'user', content: '   ' },
+        { role: 'assistant', content: 'Welcome message' },
+        { role: 'user', content: 'First question' },
+        { role: 'user', content: 'More detail' },
+        { role: 'assistant', content: 'Part A' },
+        { role: 'assistant', content: 'Part B' },
+        { role: 'user', content: 'Follow up' },
+      ],
+    });
+
+    const body = JSON.parse(fetchMock.mock.calls[0][1].body);
+    expect(body.messages).toEqual([
+      { role: 'user', content: [{ type: 'text', text: 'First question\n\nMore detail' }] },
+      { role: 'assistant', content: [{ type: 'text', text: 'Part A\n\nPart B' }] },
+      { role: 'user', content: [{ type: 'text', text: 'Follow up' }] },
+    ]);
+  });
+
+  it('forwards AbortSignal so callers can cancel an in-flight request', async () => {
+    const controller = new AbortController();
+    fetchMock.mockImplementationOnce(
+      (_url, init) =>
+        new Promise((_resolve, reject) => {
+          init.signal.addEventListener('abort', () => {
+            const abortError = new Error('aborted');
+            abortError.name = 'AbortError';
+            reject(abortError);
+          });
+        })
+    );
+
+    const pending = sendAiMessage({
+      profile: baseProfile,
+      mode: 'general',
+      messages: userMessages,
+      signal: controller.signal,
+    });
+    controller.abort();
+
+    const error = await pending.catch((err) => err);
+    expect(error.name).toBe('AbortError');
+    expect(error.message).toBe('Request cancelled.');
+    expect(fetchMock.mock.calls[0][1].signal.aborted).toBe(true);
+  });
+
+  it('rejects immediately without calling fetch if signal is already aborted', async () => {
+    const controller = new AbortController();
+    controller.abort();
+
+    const error = await sendAiMessage({
+      profile: baseProfile,
+      mode: 'general',
+      messages: userMessages,
+      signal: controller.signal,
+    }).catch((err) => err);
+    expect(error.name).toBe('AbortError');
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 });

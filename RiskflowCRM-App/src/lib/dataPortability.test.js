@@ -49,8 +49,11 @@ import { crmClient } from '@/api/crmClient';
 import {
   DATASETS,
   IMPORT_TARGETS,
+  collectColumns,
   exportRowsToCsv,
   exportRowsToOds,
+  exportRowsToPdf,
+  generateCsvTemplate,
   getDatasetByKey,
   importRowsToDataset,
   normalizeRows,
@@ -356,9 +359,10 @@ describe('importRowsToDataset', () => {
     expect(payload.last_name).toBe('Bo');
   });
 
-  it('cleans currency formatting when importing sales amounts', async () => {
+  it('cleans currency formatting when importing sales amounts and routes through crmClient.sales.create', async () => {
     await importRowsToDataset('sales', [{ Product: 'Widget', Qty: '2', Total: '$1,234.50', Date: '2024-01-05' }]);
-    const payload = crmClient.entities.Sale.create.mock.calls.at(-1)[0];
+    expect(crmClient.entities.Sale.create).not.toHaveBeenCalled();
+    const payload = crmClient.sales.create.mock.calls.at(-1)[0];
     expect(payload).toMatchObject({
       product_name: 'Widget',
       quantity: 2,
@@ -367,6 +371,30 @@ describe('importRowsToDataset', () => {
       channel: 'imported',
       sale_date: '2024-01-05',
     });
+  });
+
+  it('resolves product_id by SKU or name when importing sales', async () => {
+    crmClient.products.list.mockResolvedValueOnce([
+      { id: 'prod-1', name: 'Widget Pro', sku: 'WID-001', status: 'active' },
+    ]);
+    await importRowsToDataset('sales', [{ SKU: 'wid-001', Product: 'Other', Qty: '1', Total: '50' }]);
+    expect(crmClient.sales.create.mock.calls.at(-1)[0].product_id).toBe('prod-1');
+  });
+
+  it('omits blank tax_rate, tax_amount, and total_amount when importing quotes while preserving explicit 0', async () => {
+    await importRowsToDataset('quotes', [
+      { Title: 'Blank tax quote', Customer: 'Acme', Subtotal: '100', 'Tax Rate': '', Tax: '  ', Total: '' },
+      { Title: 'Zero tax quote', Customer: 'Beta', Subtotal: '200', 'Tax Rate': '0', Tax: '0', Total: '200' },
+    ]);
+    const calls = crmClient.quotes.create.mock.calls.slice(-2).map((call) => call[0]);
+    expect(calls[0]).not.toHaveProperty('tax_rate');
+    expect(calls[0]).not.toHaveProperty('tax_amount');
+    expect(calls[0]).not.toHaveProperty('total_amount');
+    expect(calls[0].subtotal).toBe(100);
+
+    expect(calls[1].tax_rate).toBe(0);
+    expect(calls[1].tax_amount).toBe(0);
+    expect(calls[1].total_amount).toBe(200);
   });
 
   it('generates a unique IMP- sku for products without one', async () => {
@@ -445,11 +473,98 @@ describe('importRowsToDataset', () => {
     ['sales', { Product: 'Widget', Total: 'TBD' }, 'Sale amount is not a number'],
     ['products', { stock: '3' }, 'Product needs a name or SKU'],
   ])('rejects invalid %s rows: %j', async (target, row, message) => {
+    const callsBefore = target === 'sales' ? crmClient.sales.create.mock.calls.length : 0;
     const result = await importRowsToDataset(target, [row]);
     expect(result).toMatchObject({ imported: 0, failed: 1 });
     expect(result.errors).toEqual([{ row: 2, message }]);
-    const mock = crmClient[target === 'expenses' ? 'expenses' : target === 'sales' ? 'sales' : 'products'];
-    const creator = target === 'sales' ? crmClient.entities.Sale.create : mock.create;
-    expect(creator).not.toHaveBeenCalled();
+    if (target === 'sales') {
+      expect(crmClient.sales.create.mock.calls.length).toBe(callsBefore);
+      expect(crmClient.entities.Sale.create).not.toHaveBeenCalled();
+    } else {
+      const mock = crmClient[target === 'expenses' ? 'expenses' : 'products'];
+      expect(mock.create).not.toHaveBeenCalled();
+    }
+  });
+});
+
+describe('Phase 1B dataPortability regressions', () => {
+  it('projects only safe user fields when exporting users and strips password/password_hash', async () => {
+    crmClient.users.list.mockResolvedValueOnce([
+      {
+        id: 'u1',
+        full_name: 'Alice Admin',
+        email: 'alice@example.com',
+        role: 'admin',
+        status: 'active',
+        ai_enabled: true,
+        created_date: '2026-01-01',
+        password: 'plain-text-password',
+        password_hash: 'pbkdf2$sha256$secret',
+        api_token: 'tok_secret',
+      },
+    ]);
+
+    const usersDataset = getDatasetByKey('users');
+    const rows = await usersDataset.fetcher();
+    expect(rows).toEqual([
+      {
+        id: 'u1',
+        full_name: 'Alice Admin',
+        email: 'alice@example.com',
+        role: 'admin',
+        status: 'active',
+        ai_enabled: true,
+        created_date: '2026-01-01',
+      },
+    ]);
+    expect(rows[0]).not.toHaveProperty('password');
+    expect(rows[0]).not.toHaveProperty('password_hash');
+    expect(rows[0]).not.toHaveProperty('api_token');
+  });
+
+  it('strips leading UTF-8 BOM from CSV headers before parsing', async () => {
+    const result = await parseSpreadsheetFile({
+      name: 'excel-export.csv',
+      text: async () => '\uFEFFfirst_name,email\r\nAda,ada@example.com\r\n',
+    });
+    expect(result.columns).toEqual(['first_name', 'email']);
+    expect(result.rows).toEqual([{ first_name: 'Ada', email: 'ada@example.com' }]);
+  });
+
+  it('rejects oversized compressed ODS files (>10 MB)', async () => {
+    const oversized = new ArrayBuffer(10 * 1024 * 1024 + 1);
+    await expect(
+      parseSpreadsheetFile({ name: 'huge.ods', arrayBuffer: async () => oversized })
+    ).rejects.toThrow('10 MB compressed size limit');
+  });
+
+  it('rejects ODS files whose content.xml inflates beyond 25 MB', async () => {
+    const { zipSync, strToU8 } = await import('fflate');
+    const hugeXml = ' '.repeat(26 * 1024 * 1024);
+    const bytes = zipSync({ 'content.xml': strToU8(hugeXml) });
+    await expect(
+      parseSpreadsheetFile({ name: 'bomb.ods', arrayBuffer: async () => bytes.buffer })
+    ).rejects.toThrow('25 MB decompressed size limit');
+  });
+
+  it('collectColumns returns the union of keys across all rows in first-seen order', async () => {
+    expect(collectColumns([{ a: 1 }, { b: 2, a: 3 }, { c: 4 }])).toEqual(['a', 'b', 'c']);
+    expect(collectColumns([])).toEqual([]);
+
+    const autoTable = (await import('jspdf-autotable')).default;
+    const jsPDF = (await import('jspdf')).default;
+    const docMock = { setFontSize: vi.fn(), text: vi.fn(), setTextColor: vi.fn(), save: vi.fn() };
+    jsPDF.mockImplementationOnce(() => docMock);
+    exportRowsToPdf({ rows: [{ a: 1 }, { a: 2, b: 3 }], label: 'union-pdf', title: 'Union' });
+    expect(autoTable.mock.calls.at(-1)[1].head).toEqual([['a', 'b']]);
+  });
+
+  it('generateCsvTemplate returns expected headers and throws for unknown keys', () => {
+    expect(generateCsvTemplate('contacts')).toBe('first_name,last_name,email,phone,company,status,source');
+    expect(generateCsvTemplate('users')).toBe('id,full_name,email,role,status,ai_enabled,created_date');
+    expect(generateCsvTemplate('quotes')).toContain('subtotal');
+    expect(generateCsvTemplate('sales')).toContain('product_id');
+    expect(() => generateCsvTemplate('unknown_key')).toThrow('No CSV template available');
+    expect(() => generateCsvTemplate('toString')).toThrow('No CSV template available');
   });
 });
